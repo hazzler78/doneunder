@@ -45,15 +45,25 @@ import {
 } from "@/lib/diver-documents";
 import { isAiConfigured, isEmailConfigured } from "@/lib/feature-flags";
 import {
+  alreadyAppliedMessage,
   applicationDraft,
   applyAddressForJob,
   applyBlockReason,
+  claimMaySend,
+  companyNameFromJobTitle,
+  competingClaimMessage,
+  existingApplicationMessage,
   formatMatchReason,
   isJobOpen,
-  loadAppliedJobIds,
+  loadJobApplicationRows,
   loadOpenJobs,
+  recordHermesJobApplication,
+  reconcileApplyReply,
   resolveJobRef,
   scoreDiverAgainstJob,
+  toHermesMatchView,
+  withJobApplyLock,
+  type JobApplicationRecord,
   type PublicJob,
 } from "@/lib/jobs";
 import { formatManualPublishFailure } from "@/lib/publish-blockers";
@@ -111,6 +121,8 @@ export type JobSuggestion = {
   score: number;
   canApply: boolean;
   applied?: boolean;
+  fit?: string;
+  sayToDiver?: string;
 };
 
 export type HermesChatMessage = {
@@ -200,22 +212,49 @@ function scoreJobsForDiver(
   jobs: PublicJob[],
   profile: DiverProfileFull,
   appliedJobIds: Set<string> = new Set(),
+  appliedRecords: Map<string, JobApplicationRecord> = new Map(),
 ): JobSuggestion[] {
   return jobs
     .map((job) => {
       const match = matchProfileToJob(job, profile);
+      const view = toHermesMatchView(match, job);
+      const prior = appliedRecords.get(job.id);
+      const applied = appliedJobIds.has(job.id);
+      const sayToDiver = prior
+        ? alreadyAppliedMessage(prior.company || companyNameFromJobTitle(job.title), prior.appliedAt)
+        : view.sayToDiver;
       return {
         id: job.id,
         title: job.title,
         location: job.location,
         reason: formatMatchReason(match),
         score: match.score,
-        canApply: match.canApply,
-        applied: appliedJobIds.has(job.id),
+        canApply: match.canApply && !applied,
+        applied,
+        fit: applied ? "not_ready" : view.fit,
+        sayToDiver,
       };
     })
     .sort((a, b) => b.score - a.score)
     .slice(0, 3);
+}
+
+function modelJobSuggestion(item: JobSuggestion) {
+  const ready = item.canApply === true && !item.applied;
+  return {
+    id: item.id,
+    title: item.title,
+    location: item.location,
+    canApply: ready,
+    applied: item.applied === true,
+    fit: ready ? (item.fit ?? "possible") : "not_ready",
+    score: ready ? item.score : null,
+    strongFit: ready && item.fit === "strong",
+    offerApply: ready,
+    askForConfirmation: ready,
+    sayToDiver: item.sayToDiver ?? item.reason,
+    reason: item.reason,
+  };
 }
 
 async function loadAppliedCompanyIds(supabase: SupabaseClient, diverId: string) {
@@ -469,9 +508,9 @@ Other tools:
 - match_job when they name one campaign, say yes to one you just offered, or the message includes a job id. Always call it before saying they fit or do not fit.
 - NEVER ask the diver to type a job ID. IDs are in open_campaigns. If they say "yes" after you offered the saturation role, call match_job with that campaign's id (title match is enough).
 - match_job accepts a job id or a title fragment from open_campaigns (company name in the title is enough).
-- match_job and find_matching_jobs return the same verdict the job cards show. Repeat that reason. Do not say the diver lacks a ticket the reason lists as Current, and do not say they hold one it lists as Missing. Only quote fit (strong/possible/weak), score, and ticket status from the latest match_job or apply_job tool result — never invent a fit score or "current" ticket from an upload filename. certifications[] in profile context is the only ticket list for matching; stored certificate filenames are not tickets. "via …" names the certificate on their CV that satisfied the requirement. Offshore Diver Medical counts as HSE Diver Medical. G31 / German Tauchtauglichkeit does not accept a generic foreign hospital medical (e.g. "Medical buceo"). If match.needsReview is non-empty, say those tickets need review and do not offer apply. A row that is only the word IMCA, with no dates, is not a held ticket. A year with no issued or expires label is not an expiry, so do not call HSE SCUBA 2025 expired. A range such as 2025–2027 is the years printed on the certificate.
-- After match_job, if canApply is false, do not offer apply — including when tickets are missing, expired, or in needsReview. Tell them what blocks apply. If canApply is true, show the draft (including the real company inbox) and wait for a clear yes.
-- apply_job sends CV + certificates only to the campaign's verified contractor inbox. Campaigns without an inbox are not listed. Never invent a company email. Never send to hello@ or DoneUnder as a fake listing desk. Never send without confirmed=true. If already_applied, do not send again. Each application email includes a private online CV link (about 90 days). The diver can list or revoke links with list_cv_share_links / revoke_cv_share_link or in workspace under Contact & CV sharing.
+- match_job and find_matching_jobs return the same verdict the job cards show. Repeat sayToDiver. Do not say the diver lacks a ticket the reason lists as Current, and do not say they hold one it lists as Missing. Only quote fit, score, and ticket status from the latest match_job or apply_job tool result — never invent a fit score or "current" ticket from an upload filename. Never say "strong fit", "perfect fit", or "score 100" unless that tool result has strongFit true and score is exactly 100. If score is null or fit is not_ready, there is no score to quote. certifications[] in profile context is the only ticket list for matching; stored certificate filenames are not tickets. "via …" names the certificate on their CV that satisfied the requirement. Offshore Diver Medical counts as HSE Diver Medical only for an HSE/OEUK medical requirement. It does not satisfy G31 / German Tauchtauglichkeit. An HSE, OEUK, or OGUK medical against a G31 requirement is needsReview, canApply is false, and the diver must upload a G31. G31 / German Tauchtauglichkeit does not accept a generic foreign hospital medical (e.g. "Medical buceo"). If needsReview, missing, or expired is non-empty, canApply is false: say which requirement blocks apply and what to upload, and do not offer apply. A row that is only the word IMCA, with no dates, is not a held ticket. A year with no issued or expires label is not an expiry, so do not call HSE SCUBA 2025 expired. A range such as 2025–2027 is the years printed on the certificate.
+- After match_job, quote sayToDiver. If canApply is false, fit is not_ready, or askForConfirmation is false, do not ask the diver to confirm an application and do not show a draft. If canApply is true, show the draft (including the real company inbox) and wait for a clear yes.
+- apply_job sends CV + certificates only to the campaign's verified contractor inbox. It uses the same canApply rules as match_job, including needsReview. Campaigns without an inbox are not listed. Never invent a company email. Never send to hello@ or DoneUnder as a fake listing desk. Never send without confirmed=true. If already_applied is true, do not send again and repeat sayToDiver exactly (it names the company and the date). Never say the application was sent in that case. Each application email includes a private online CV link (about 90 days). The diver can list or revoke links with list_cv_share_links / revoke_cv_share_link or in workspace under Contact & CV sharing.
 - list_diving_companies when they ask about diving companies, who hires juniors/graduates, contractors in a country/region, or want work beyond the open campaign board. Prefer hire_graduates=true for fresh school graduates. Show soft fit % and typical tickets; still list weak fits.
 - apply_to_company only when has_apply_email / canApply is true for that company (verified careers inbox on file). Warn about missing typical tickets but do NOT hard-block — grads may still send after a clear yes. Never invent a company email. Never send without confirmed=true. If already applied to that company, do not send again.
 - If a company has no apply email, browse only: share website/notes and suggest building the CV / open campaigns; do not invent contacts.
@@ -595,6 +634,40 @@ function shouldAttachCertificates(input: {
   }
   const blob = `${input.subject}\n${input.body}`;
   return /\bcertificates?\b/i.test(blob) && /\b(attached|attachment)\b/i.test(blob);
+}
+
+function readApplySignals(result: { steps?: readonly unknown[] }) {
+  let sent = false;
+  let alreadyAppliedMessage: string | null = null;
+  let blockedMessage: string | null = null;
+  const visit = (toolName: string | undefined, output: unknown) => {
+    if (!output || typeof output !== "object") return;
+    const record = output as Record<string, unknown>;
+    if (toolName === "apply_job") {
+      if (record.ok === true && record.sent !== false) sent = true;
+      if (record.already_applied === true) {
+        const message = typeof record.sayToDiver === "string" ? record.sayToDiver : record.error;
+        if (typeof message === "string" && message.trim()) alreadyAppliedMessage = message;
+      }
+      if (record.ok === false && record.canApply === false && typeof record.sayToDiver === "string") {
+        blockedMessage = record.sayToDiver;
+      }
+    }
+    if (toolName === "match_job" && record.canApply === false && typeof record.sayToDiver === "string") {
+      blockedMessage = record.sayToDiver;
+    }
+  };
+  for (const rawStep of result.steps ?? []) {
+    const step = rawStep as {
+      toolResults?: Array<{ toolName?: string; output?: unknown }>;
+      content?: Array<{ type?: string; toolName?: string; output?: unknown }>;
+    };
+    for (const toolResult of step.toolResults ?? []) visit(toolResult.toolName, toolResult.output);
+    for (const part of step.content ?? []) {
+      if (part.type === "tool-result") visit(part.toolName, part.output);
+    }
+  }
+  return { sent, alreadyAppliedMessage, blockedMessage };
 }
 
 function buildHermesReply(input: {
@@ -795,7 +868,14 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
   } catch (error) {
     console.error("Failed to restore CV rows from polished JSON:", error);
   }
-  const appliedJobIds = await loadAppliedJobIds(input.supabase, input.diverId);
+  const applicationRows = await loadJobApplicationRows(input.supabase, input.diverId);
+  const appliedJobIds = new Set(applicationRows.filter((row) => row.ok).map((row) => row.jobId));
+  const appliedRecords = new Map<string, JobApplicationRecord>();
+  for (const row of applicationRows) {
+    if (!row.ok) continue;
+    const prev = appliedRecords.get(row.jobId);
+    if (!prev || row.appliedAt > prev.appliedAt) appliedRecords.set(row.jobId, row);
+  }
   const suggestions: JobSuggestion[] = [];
 
   if (isInboundFollowUpDecline(input.message, input.pendingInbound ?? null)) {
@@ -1154,16 +1234,18 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
       inputSchema: z.object({}),
       execute: async () => {
         const openJobs = await loadOpenJobs(input.supabase);
-        state.suggestions = scoreJobsForDiver(openJobs, state.profile, appliedJobIds);
+        state.suggestions = scoreJobsForDiver(openJobs, state.profile, appliedJobIds, appliedRecords);
         return {
           count: state.suggestions.length,
-          suggestions: state.suggestions,
+          instruction:
+            "Quote sayToDiver. If canApply is false or score is null, do not call it a strong fit or score 100, and do not ask the diver to apply.",
+          suggestions: state.suggestions.map(modelJobSuggestion),
         };
       },
     }),
     match_job: tool({
       description:
-        "Score the logged-in diver against one campaign. Use when they click Match, name a listing, or say yes to a campaign you just offered. job_id may be an id or a title fragment (saturation, German Bight).",
+        "Score the logged-in diver against one campaign using the same canApply rules as apply_job. needsReview blocks apply (an HSE, OEUK, or OGUK medical does not satisfy G31). If canApply is false, fit is not_ready, score is null, and you must quote sayToDiver — do not call it a strong or perfect fit, do not say score 100, and do not ask them to confirm. job_id may be an id or a title fragment (saturation, German Bight).",
       inputSchema: z.object({
         job_id: z.string().describe("Public job id, or a title fragment such as saturation"),
       }),
@@ -1178,6 +1260,12 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
           };
         }
         const match = matchProfileToJob(job, state.profile);
+        const view = toHermesMatchView(match, job);
+        const prior = appliedRecords.get(job.id);
+        const applied = appliedJobIds.has(job.id);
+        const sayToDiver = prior
+          ? alreadyAppliedMessage(prior.company || companyNameFromJobTitle(job.title), prior.appliedAt)
+          : view.sayToDiver;
         state.suggestions = [
           {
             id: job.id,
@@ -1185,10 +1273,13 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
             location: job.location,
             reason: formatMatchReason(match),
             score: match.score,
-            canApply: match.canApply,
-            applied: appliedJobIds.has(job.id),
+            canApply: match.canApply && !applied,
+            applied,
+            fit: applied || !match.canApply ? "not_ready" : view.fit,
+            sayToDiver,
           },
         ];
+        const ready = match.canApply && !applied;
         return {
           ok: true,
           job: {
@@ -1201,14 +1292,24 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
             requiredCerts: job.requiredCerts,
             open: match.open,
           },
-          match,
-          apply: applicationDraft(job, livingCvDisplayName(state.profile, input.displayName)),
+          ...view,
+          canApply: ready,
+          fit: ready ? view.fit : "not_ready",
+          score: ready ? view.score : null,
+          strongFit: ready && view.strongFit,
+          offerApply: ready,
+          askForConfirmation: ready,
+          already_applied: applied,
+          sayToDiver,
+          apply: ready
+            ? applicationDraft(job, livingCvDisplayName(state.profile, input.displayName))
+            : null,
         };
       },
     }),
     apply_job: tool({
       description:
-        "Apply the diver to one campaign after they confirm. Sends the living CV and certificate pack to the campaign's verified contractor inbox. Refuses when tickets are expired/missing or there is no applyEmail. Never invent an inbox. Never send without confirmed=true.",
+        "Apply the diver to one campaign after they confirm. Uses the same canApply result as match_job, including needsReview (HSE/OEUK/OGUK medical against G31 does not pass). Sends the living CV and certificate pack only when canApply is true. Refuses when tickets are expired, missing, or need review, or when this diver already applied to this job. Never invent an inbox. Never send without confirmed=true. If already_applied, repeat sayToDiver and do not say the application was sent.",
       inputSchema: z.object({
         job_id: z.string(),
         confirmed: z.boolean().describe("True only after the diver approved this application."),
@@ -1224,93 +1325,187 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
           };
         }
         const draft = applicationDraft(job, livingCvDisplayName(state.profile, input.displayName));
+        const company = companyNameFromJobTitle(job.title);
+        const alreadyMessage = () =>
+          existingApplicationMessage(
+            [...appliedRecords.values()],
+            job.id,
+            company,
+          );
+        const knownAlready = alreadyMessage();
+        if (knownAlready) {
+          return {
+            ok: false,
+            sent: false,
+            already_applied: true,
+            canApply: false,
+            error: knownAlready,
+            sayToDiver: knownAlready,
+          };
+        }
         const match = matchProfileToJob(job, state.profile);
+        const view = toHermesMatchView(match, job);
         const blocked = applyBlockReason(match, job);
-        if (blocked) {
-          return { ok: false, error: blocked, match, draft };
+        if (blocked || !match.canApply) {
+          const sayToDiver = view.sayToDiver;
+          return {
+            ok: false,
+            sent: false,
+            canApply: false,
+            error: blocked ?? sayToDiver,
+            sayToDiver,
+            offerApply: false,
+            askForConfirmation: false,
+          };
         }
         const to = draft.to ?? applyAddressForJob(job);
         if (!to) {
           return {
             ok: false,
+            sent: false,
+            canApply: false,
             error: "Not sent. No contractor inbox on file for this campaign.",
-            match,
-            draft,
+            sayToDiver: "Not sent. No contractor inbox on file for this campaign.",
           };
         }
         if (!confirmed) {
           return {
             ok: false,
+            sent: false,
+            canApply: true,
             message: "Not sent. Show the draft and wait for a clear yes.",
-            match,
+            sayToDiver: view.sayToDiver,
             draft,
           };
         }
         if (!isJobOpen(job)) {
-          return { ok: false, error: "This campaign has closed or has no contractor inbox.", draft };
+          return {
+            ok: false,
+            sent: false,
+            canApply: false,
+            error: "This campaign has closed or has no contractor inbox.",
+            sayToDiver: "This campaign has closed or has no contractor inbox.",
+          };
         }
         if (!input.userEmail) {
-          return { ok: false, error: "Logged-in account has no email address on file.", draft };
+          return { ok: false, sent: false, error: "Logged-in account has no email address on file.", draft };
         }
 
-        const { data: prior } = await input.supabase
-          .from("ai_interactions")
-          .select("id, input, output")
-          .eq("actor_id", input.diverId)
-          .eq("feature", "hermes_apply_job")
-          .order("created_at", { ascending: false })
-          .limit(30);
-        const already = (prior ?? []).some((row) => {
-          try {
-            const parsed = typeof row.input === "string" ? JSON.parse(row.input) : row.input;
-            return parsed && typeof parsed === "object" && (parsed as { jobId?: string }).jobId === job.id;
-          } catch {
-            return false;
+        return withJobApplyLock(`${input.diverId}:${job.id}`, async () => {
+          const freshRows = await loadJobApplicationRows(input.supabase, input.diverId);
+          const freshAlready = existingApplicationMessage(freshRows, job.id, company);
+          if (freshAlready) {
+            return {
+              ok: false,
+              sent: false,
+              already_applied: true,
+              canApply: false,
+              error: freshAlready,
+              sayToDiver: freshAlready,
+            };
           }
-        });
-        if (already) {
-          return { ok: false, already_applied: true, error: "Already applied to this campaign.", draft };
-        }
 
-        const result = await sendDiverFollowUpEmail({
-          supabase: input.supabase,
-          diverId: input.diverId,
-          username: input.username,
-          displayName: livingCvDisplayName(state.profile, input.displayName),
-          userEmail: input.userEmail,
-          profile: state.profile,
-          to,
-          subject: draft.subject,
-          body: draft.body,
-          attachCv: true,
-          attachCertificates: true,
-          pendingInbound: input.pendingInbound ?? null,
-          shareContext: { jobId: job.id },
-        });
+          const claimId = crypto.randomUUID();
+          const claimed = await recordHermesJobApplication(input.supabase, {
+            actorId: input.diverId,
+            jobId: job.id,
+            title: job.title,
+            company,
+            to,
+            phase: "claim",
+            claimId,
+            output: { ok: false, phase: "claim" },
+          });
+          if (!claimed) {
+            return {
+              ok: false,
+              sent: false,
+              error: "Not sent. I could not record the application, so I did not email the company.",
+              sayToDiver: "Not sent. I could not record the application, so I did not email the company.",
+            };
+          }
 
-        await logAgentInteraction({
-          actorId: input.diverId,
-          feature: "hermes_apply_job",
-          input: { jobId: job.id, title: job.title, to },
-          output: result,
-        });
+          const claimedRows = await loadJobApplicationRows(input.supabase, input.diverId);
+          const raced = existingApplicationMessage(claimedRows, job.id, company);
+          if (raced || !claimMaySend(claimedRows, job.id, claimId)) {
+            await recordHermesJobApplication(input.supabase, {
+              actorId: input.diverId,
+              jobId: job.id,
+              title: job.title,
+              company,
+              to,
+              phase: "failed",
+              claimId,
+              output: { ok: false, error: "duplicate" },
+            });
+            const message = raced ?? competingClaimMessage(claimedRows, job.id, claimId, company);
+            return {
+              ok: false,
+              sent: false,
+              already_applied: true,
+              canApply: false,
+              error: message,
+              sayToDiver: message,
+            };
+          }
 
-        if (!result.ok) {
-          return { ok: false, error: result.error, draft };
-        }
-        appliedJobIds.add(job.id);
-        state.suggestions = state.suggestions.map((item) =>
-          item.id === job.id ? { ...item, applied: true } : item,
-        );
-        return {
-          ok: true,
-          to,
-          from: result.from,
-          attached: result.attached,
-          jobId: job.id,
-          title: job.title,
-          applied: true,
-        };
+          const result = await sendDiverFollowUpEmail({
+            supabase: input.supabase,
+            diverId: input.diverId,
+            username: input.username,
+            displayName: livingCvDisplayName(state.profile, input.displayName),
+            userEmail: input.userEmail!,
+            profile: state.profile,
+            to,
+            subject: draft.subject,
+            body: draft.body,
+            attachCv: true,
+            attachCertificates: true,
+            pendingInbound: input.pendingInbound ?? null,
+            shareContext: { jobId: job.id },
+          });
+
+          await recordHermesJobApplication(input.supabase, {
+            actorId: input.diverId,
+            jobId: job.id,
+            title: job.title,
+            company,
+            to,
+            phase: result.ok ? "sent" : "failed",
+            claimId,
+            output: result.ok
+              ? { ok: true, id: result.id, from: result.from }
+              : { ok: false, error: result.error },
+          });
+
+          if (!result.ok) {
+            return { ok: false, sent: false, error: result.error, draft };
+          }
+          const sentAt = new Date().toISOString();
+          appliedRecords.set(job.id, {
+            jobId: job.id,
+            company,
+            appliedAt: sentAt,
+            ok: true,
+            phase: "sent",
+            claimId,
+          });
+          appliedJobIds.add(job.id);
+          state.suggestions = state.suggestions.map((item) =>
+            item.id === job.id ? { ...item, applied: true, canApply: false, sayToDiver: alreadyAppliedMessage(company, sentAt) } : item,
+          );
+          return {
+            ok: true,
+            sent: true,
+            to,
+            from: result.from,
+            attached: result.attached,
+            jobId: job.id,
+            title: job.title,
+            company,
+            applied: true,
+          };
+        });
       },
     }),
     list_diving_companies: tool({
@@ -1945,14 +2140,17 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
   });
 
   const toolFailures = collectToolFailures(result);
-  const reply = buildHermesReply({
-    text: result.text,
-    cvUpdated: state.cvUpdated,
-    updatedParts: state.updatedParts,
-    toolFailures,
-    emailSent: state.emailSent,
-    emailAttached: state.emailAttached,
-  });
+  const reply = reconcileApplyReply(
+    buildHermesReply({
+      text: result.text,
+      cvUpdated: state.cvUpdated,
+      updatedParts: state.updatedParts,
+      toolFailures,
+      emailSent: state.emailSent,
+      emailAttached: state.emailAttached,
+    }),
+    readApplySignals(result),
+  );
 
   return {
     reply,

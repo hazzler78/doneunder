@@ -61,9 +61,9 @@ After `match_job` and a **clear yes**, `apply_job` sends the living CV PDF + cer
 - **Required:** `PublicJob.applyEmail` from the company’s own careers / imprint page (or a live public ad that names that inbox). Never invent one. Never fall back to `hello@doneunder.ai`.
 - Campaigns **without** `applyEmail` are **hidden** from `/jobs`, Hermes `open_campaigns`, match, and apply.
 - Confirm first (`confirmed=true`). No send on a maybe.
-- Do not re-send if `hermes_apply_job` already logged that `jobId`.
+- Do not re-send if a successful `hermes_apply_job` row already logged that `jobId`. Say `You already applied to <company> on <date>`. A second click must not send another email.
 - Closed campaigns (`closesAt` / status) cannot be applied to.
-- Required tickets that are **expired or missing** block `apply_job`. Same-day expiry still counts as current. A ticket with no date is current-but-unknown — Hermes should ask for the date, not invent one.
+- Required tickets that are **expired, missing, or in needsReview** block `apply_job`. Match and apply use the same `canApply` flag. An HSE, OEUK, OGUK, or foreign hospital medical against a G31 requirement is needsReview, not a strong fit. Hermes names the blocking requirement and what to upload. Same-day expiry still counts as current. A ticket with no date is current-but-unknown — Hermes should ask for the date, not invent one.
 - Do **not** write catalog job ids into an `applications` UUID table. Catalog ids are slugs (`job-baltic-taucher-2026-11`), not Postgres UUIDs.
 
 `hello@` remains a **company contact** address for listing requests — not an apply desk.
