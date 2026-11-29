@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decideInboxAccess } from "../lib/inbox-auth";
+import { describeImapFailure, ImapReadError } from "../lib/inbox-failure";
 import {
   htmlToPlainText,
   linkOutreachReplies,
@@ -173,6 +174,30 @@ describe("inbox text", () => {
   });
 });
 
+describe("imap failure categories", () => {
+  it("separates dns, timeout, and tls from other errors", () => {
+    const dns = describeImapFailure(Object.assign(new Error("getaddrinfo ENOTFOUND imap.one.com"), { code: "ENOTFOUND" }));
+    assert.equal(dns.category, "dns");
+    assert.match(dns.reason, /imap\.one\.com:993/);
+    assert.equal(dns.log.port, 993);
+
+    const timeout = describeImapFailure(Object.assign(new Error("connect ETIMEDOUT 1.2.3.4:993"), { code: "ETIMEDOUT" }));
+    assert.equal(timeout.category, "timeout");
+
+    const tls = describeImapFailure(
+      Object.assign(new Error("Hostname/IP does not match certificate's altnames"), {
+        code: "ERR_TLS_CERT_ALTNAME_INVALID",
+      }),
+    );
+    assert.equal(tls.category, "tls");
+    assert.match(tls.reason, /altnames/);
+
+    const other = describeImapFailure(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    assert.equal(other.category, "other");
+    assert.equal(other.log.code, "ECONNRESET");
+  });
+});
+
 describe("inbox access", () => {
   it("accepts an admin session or a matching bearer token, and nothing else", () => {
     assert.deepEqual(
@@ -249,7 +274,37 @@ describe("inbox sync with a fake mailbox", () => {
     assert.equal(result.stale, true);
     assert.equal(result.messages[0]?.subject, "Saved");
     assert.match(result.warning ?? "", /timed out/i);
+    assert.match(result.reason ?? "", /^timeout:.*imap\.one\.com:993/);
     assert.match(publicImapError(new Error("IMAP login failed")), /ONECOM_IMAP_PASSWORD/);
+  });
+
+  it("returns a safe auth reason and never the password", async () => {
+    const secret = "hunter2-mailbox-secret";
+    const failure = describeImapFailure(
+      Object.assign(new Error(`Command failed ${secret}`), {
+        authenticationFailed: true,
+        serverResponseCode: "AUTHENTICATIONFAILED",
+        responseText: `NO [AUTHENTICATIONFAILED] Invalid credentials ${secret}`,
+      }),
+      { host: "imap.one.com", port: 993, secrets: [secret] },
+    );
+    assert.equal(failure.category, "auth");
+    assert.equal(JSON.stringify(failure).includes(secret), false);
+    assert.match(failure.reason, /AUTHENTICATIONFAILED/);
+    assert.match(failure.log.serverResponse ?? "", /\[redacted\]/);
+
+    const mailbox: InboxMailbox = {
+      async fetchRecent() {
+        throw new ImapReadError(failure);
+      },
+      async markSeen() {
+        throw new Error("should not mark seen");
+      },
+    };
+    const result = await syncInbox({ mailbox, cache: memoryCache(), limit: 50 });
+    assert.equal(result.reason, failure.reason);
+    assert.match(result.warning ?? "", /ONECOM_IMAP_PASSWORD/);
+    assert.equal((result.reason ?? "").includes(secret), false);
   });
 
   it("does not open a mailbox when credentials are absent", async () => {

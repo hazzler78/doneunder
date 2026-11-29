@@ -40,6 +40,7 @@ export type InboxReadResult = {
   configured: boolean;
   stale: boolean;
   warning: string | null;
+  reason: string | null;
   messages: InboxView[];
 };
 
@@ -203,6 +204,7 @@ export async function readInbox(since: string | null): Promise<InboxReadResult |
       configured: false,
       stale: false,
       warning: cacheProblem(error) ?? "Supabase service role is not configured.",
+      reason: cacheProblem(error),
       messages: [],
     };
   }
@@ -220,6 +222,7 @@ export async function readInbox(since: string | null): Promise<InboxReadResult |
       configured: Boolean(createInboxMailbox()),
       stale: true,
       warning: problem ?? "Could not read the mailbox.",
+      reason: problem,
       messages: [],
     };
   }
@@ -232,6 +235,7 @@ export async function readInbox(since: string | null): Promise<InboxReadResult |
     configured: synced.configured,
     stale: synced.stale,
     warning,
+    reason: synced.reason,
     messages: withLinks(filtered.messages, outreach),
   };
 }
