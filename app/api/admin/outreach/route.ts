@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/admin-access";
+import { markOutreachDraftSent } from "@/lib/outreach-drafts";
 import { executeAdminOutreach } from "@/lib/outreach-send";
 import { OUTREACH_LIMITS, outreachDeliveryNote } from "@/lib/outreach-mail";
 
@@ -29,6 +30,7 @@ const requestSchema = z.object({
       references: z.string().max(4000).optional().default(""),
     })
     .optional(),
+  draftId: z.string().uuid().optional(),
 });
 
 function clientError(error: unknown): { status: number; error: string } {
@@ -78,6 +80,10 @@ export async function POST(req: Request) {
       force: parsed.data.force,
       reply: parsed.data.reply,
     });
+
+    if (parsed.data.draftId && result.results.some((item) => item.status === "sent")) {
+      await markOutreachDraftSent(parsed.data.draftId);
+    }
 
     return NextResponse.json({
       ok: true,

@@ -46,22 +46,40 @@ function rowIsBlank(row: Row) {
 export function OutreachComposer({
   liveSendAvailable,
   prefill = null,
+  draft = null,
 }: {
   liveSendAvailable: boolean;
   prefill?: OutreachReplyPrefill | null;
+  draft?: {
+    id: string;
+    campaign: string;
+    subject: string;
+    body: string;
+    recipients: { email: string; name: string | null }[];
+  } | null;
 }) {
   const router = useRouter();
-  const nextKey = useRef(2);
+  const starting = draft?.recipients?.length
+    ? draft.recipients
+    : prefill?.email
+      ? [{ email: prefill.email, name: prefill.name }]
+      : [];
+  const nextKey = useRef(Math.max(2, starting.length + 1));
   const inflight = useRef(false);
   const replyRef = useRef(prefill);
-  const [campaign, setCampaign] = useState(prefill?.campaign ?? "");
-  const [subjectTemplate, setSubjectTemplate] = useState(prefill?.subject ?? "");
-  const [bodyTemplate, setBodyTemplate] = useState(prefill?.body ?? "");
-  const [rows, setRows] = useState<Row[]>([
-    prefill?.email
-      ? { ...blankRow("row-1"), email: prefill.email, name: prefill.name }
-      : blankRow("row-1"),
-  ]);
+  const draftIdRef = useRef(draft?.id ?? null);
+  const [campaign, setCampaign] = useState(draft?.campaign ?? prefill?.campaign ?? "");
+  const [subjectTemplate, setSubjectTemplate] = useState(draft?.subject ?? prefill?.subject ?? "");
+  const [bodyTemplate, setBodyTemplate] = useState(draft?.body ?? prefill?.body ?? "");
+  const [rows, setRows] = useState<Row[]>(
+    starting.length
+      ? starting.map((recipient, index) => ({
+          ...blankRow(`row-${index + 1}`),
+          email: recipient.email,
+          name: recipient.name ?? "",
+        }))
+      : [blankRow("row-1")],
+  );
   const [paste, setPaste] = useState("");
   const [dryRun, setDryRun] = useState(true);
   const [force, setForce] = useState(false);
@@ -132,6 +150,7 @@ export function OutreachComposer({
           dryRun: willDryRun,
           force,
           confirm: true,
+          draftId: draftIdRef.current ?? undefined,
           reply: replyRef.current?.inReplyTo
             ? {
                 toEmail: replyRef.current.email,
@@ -164,6 +183,11 @@ export function OutreachComposer({
 
   return (
     <div className="space-y-8">
+      {draft ? (
+        <p className="text-sm text-muted-foreground">
+          This is an unsent draft. Check the preview and confirm before anyone is emailed.
+        </p>
+      ) : null}
       {prefill ? (
         <p className="text-sm text-muted-foreground">
           Replying to {prefill.name ? `${prefill.name} ` : ""}
