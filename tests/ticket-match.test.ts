@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ticketNeedsMedicalReview, ticketSatisfiesRequirement } from "../lib/ticket-match";
 import { JOB_CATALOG } from "../lib/job-catalog";
-import { formatMatchReason, scoreDiverAgainstJob } from "../lib/jobs";
+import { applyBlockReason, formatMatchReason, scoreDiverAgainstJob, toHermesMatchView } from "../lib/jobs";
 
 describe("ticketSatisfiesRequirement", () => {
   it("treats HSE Surface Supplied Top Up as IMCA competence", () => {
@@ -125,6 +125,42 @@ describe("scoreDiverAgainstJob with aliases", () => {
     );
     assert.ok(match.needsReview.includes("G31 Tauchtauglichkeit"));
     assert.equal(match.canApply, false);
+    assert.notEqual(match.verdict, "strong");
+    assert.ok(match.score < 100);
     assert.match(formatMatchReason(match), /Needs review/i);
+    assert.match(formatMatchReason(match), /Upload a current G31/i);
+  });
+
+  it("does not call an HSE, OEUK, or OGUK medical a G31 or a strong fit", () => {
+    const job = JOB_CATALOG.find((item) => item.id === "job-nordseetaucher-2026-11");
+    assert.ok(job);
+    for (const medical of ["HSE Diver Medical", "OEUK Medical", "OGUK Medical", "Offshore Diver Medical"]) {
+      const match = scoreDiverAgainstJob(
+        job,
+        {
+          certs: [
+            { name: "Surface Supplied (Top Up)", expiryDate: null, issuingBody: "HSE" },
+            { name: medical, expiryDate: "2027-06-01" },
+          ],
+          location: "Bremerhaven",
+        },
+        new Date("2026-11-19T12:00:00.000Z"),
+      );
+      assert.ok(match.needsReview.includes("G31 Tauchtauglichkeit"), medical);
+      assert.equal(match.have.includes("G31 Tauchtauglichkeit"), false, medical);
+      assert.equal(match.canApply, false, medical);
+      assert.notEqual(match.verdict, "strong", medical);
+      assert.ok(match.score < 100, medical);
+      const view = toHermesMatchView(match, job);
+      assert.equal(view.canApply, false, medical);
+      assert.equal(view.score, null, medical);
+      assert.equal(view.strongFit, false, medical);
+      assert.equal(view.askForConfirmation, false, medical);
+      assert.equal(view.offerApply, false, medical);
+      assert.match(view.sayToDiver, /G31 Tauchtauglichkeit/, medical);
+      assert.match(view.sayToDiver, /Upload a current G31/, medical);
+      assert.doesNotMatch(view.sayToDiver, /strong fit|score 100/i, medical);
+      assert.match(applyBlockReason(match, job) ?? "", /Not sent/, medical);
+    }
   });
 });

@@ -168,6 +168,7 @@ export function AgentWorkspace({
   const fixPrefillRef = useRef(false);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const uploadBusyRef = useRef(false);
+  const sendBusyRef = useRef(false);
 
   const firstRun = role === "diver" && !livingCv.present && documents.length === 0;
   const starters = useMemo(() => {
@@ -348,7 +349,8 @@ export function AgentWorkspace({
   }
 
   async function sendMessage(text: string, options?: { display?: string }) {
-    if (!text.trim()) return;
+    if (!text.trim() || sendBusyRef.current) return;
+    sendBusyRef.current = true;
     setSending(true);
     const userMsg: Message = { id: crypto.randomUUID(), from: "user", text: options?.display ?? text };
     setMessages((prev) => [...prev, userMsg]);
@@ -403,6 +405,7 @@ export function AgentWorkspace({
         },
       ]);
     } finally {
+      sendBusyRef.current = false;
       setSending(false);
     }
   }
@@ -1268,8 +1271,14 @@ export function AgentWorkspace({
                           <p className="truncate text-sm font-medium text-heading">{item.title}</p>
                           <p className="text-[11px] text-muted-foreground">{item.location}</p>
                         </div>
-                        <span className="shrink-0 text-xs font-semibold text-success">
-                          {applied ? "Applied" : `${item.score}%`}
+                        <span
+                          className={
+                            applied || item.canApply === true
+                              ? "shrink-0 text-xs font-semibold text-success"
+                              : "shrink-0 text-xs font-semibold text-muted-foreground"
+                          }
+                        >
+                          {applied ? "Applied" : item.canApply === true ? `${item.score}%` : "Not ready"}
                         </span>
                       </div>
                       <p className="mt-1.5 text-xs text-muted-foreground">{item.reason}</p>

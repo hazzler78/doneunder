@@ -85,8 +85,9 @@ export function matchPromptForJob(job: PublicJob) {
     job.mobilization ? `Mobilisation: ${job.mobilization}` : null,
     `Required tickets: ${job.requiredCerts.join(", ") || "not listed"}`,
     `Description: ${job.description}`,
-    `You MUST call match_job with job_id="${job.id}". Tell me the fit (strong / possible / weak), which required tickets are current, which are expired, which are missing, and the next step. Do not invent tickets I do not have. An expired required ticket is not current.`,
-    `If required tickets are expired or missing, do not offer apply. If they want to apply and canApply is true, wait for a clear yes, then call apply_job with this job_id. Do not invent a company email.`,
+    `You MUST call match_job with job_id="${job.id}". Repeat sayToDiver from that tool. Do not invent tickets I do not have. An expired required ticket is not current.`,
+    `If canApply is false (missing, expired, or needs review — including an HSE, OEUK, or OGUK medical against a G31 requirement), do not call it a strong fit or score 100, and do not ask me to confirm an application. Name the requirement that blocks apply and what I should upload.`,
+    `If canApply is true, wait for a clear yes, then call apply_job with this job_id. Do not invent a company email.`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -96,7 +97,7 @@ export function listedJobMatchPrompt(job: Pick<PublicJob, "id" | "title">) {
   return [
     `Match me to this campaign (job id ${job.id}).`,
     `Title: ${job.title}`,
-    `You MUST call match_job with job_id="${job.id}". Tell me the fit and whether I can apply.`,
+    `You MUST call match_job with job_id="${job.id}". Repeat sayToDiver. If canApply is false, do not call it a strong fit or score 100, and do not ask me to apply.`,
   ].join("\n");
 }
 
@@ -110,7 +111,7 @@ export function applyPromptForJob(job: Pick<PublicJob, "id" | "title">) {
     `Apply me to this campaign (job id ${job.id}).`,
     `Title: ${job.title}`,
     `I confirm this application. You MUST call apply_job with job_id="${job.id}" and confirmed=true.`,
-    `If required tickets are expired or missing, do not send — tell me what is blocking. Do not invent a company email.`,
+    `If canApply is false (missing, expired, or needs review), do not send — tell me which requirement blocks and what to upload. If I already applied, say so and do not send again. Do not invent a company email.`,
   ].join("\n");
 }
 
@@ -232,18 +233,18 @@ export function scoreDiverAgainstJob(
   const loc = (input.location ?? "").toLowerCase();
   const jobLoc = job.location.toLowerCase();
   const locationFit = Boolean(loc && jobLoc && (loc.includes(jobLoc) || jobLoc.includes(loc)));
-  const complete =
-    required.length > 0 && missing.length === 0 && expired.length === 0 && needsReview.length === 0;
-  const score = Math.max(
+  const ticketGap = missing.length > 0 || expired.length > 0 || needsReview.length > 0;
+  const complete = required.length > 0 && !ticketGap;
+  const open = isJobOpen(job, now);
+  const canApply = open && !ticketGap;
+  let score = Math.max(
     0,
     Math.min(100, have.length * 28 + (complete ? 16 : 0) + (locationFit ? 10 : 0) - expired.length * 12),
   );
-  const verdict: "strong" | "possible" | "weak" = complete
-    ? "strong"
-    : have.length > 0
-      ? "possible"
-      : "weak";
-  const open = isJobOpen(job, now);
+  // A blocked application must not look like a perfect score. Apply uses the same canApply flag.
+  if (!canApply) score = Math.min(score, 69);
+  const verdict: "strong" | "possible" | "weak" =
+    canApply && complete ? "strong" : have.length > 0 || needsReview.length > 0 ? "possible" : "weak";
   return {
     have,
     missing,
@@ -254,7 +255,7 @@ export function scoreDiverAgainstJob(
     score,
     verdict,
     open,
-    canApply: open && expired.length === 0 && missing.length === 0 && needsReview.length === 0,
+    canApply,
     matched,
   };
 }
@@ -284,8 +285,48 @@ export function formatMatchReason(match: JobMatch) {
     else if (match.expired.length) parts.push("Do not apply until expired tickets are renewed");
     else if (match.needsReview.length) parts.push("Do not apply until flagged tickets are confirmed");
     else if (match.missing.length) parts.push("Do not apply until missing tickets are on file");
+    parts.push(...requirementBlockSentences(match));
   }
-  return `${parts.join(". ")}.`;
+  return finishSentences(parts);
+}
+
+function finishSentences(parts: string[]) {
+  const text = parts
+    .map((part) => part.trim().replace(/\.+$/, ""))
+    .filter(Boolean)
+    .join(". ");
+  return text ? `${text}.` : "";
+}
+
+function isGermanMedicalRequirement(label: string) {
+  return /\bg\s*31\b|tauchtauglich/i.test(label);
+}
+
+/** What the diver must do before apply will accept this requirement. */
+export function requirementBlockSentences(match: JobMatch): string[] {
+  const labels = [...match.expired, ...match.missing, ...match.needsReview];
+  return labels.map((label) => requirementBlockSentence(label, match));
+}
+
+function requirementBlockSentence(label: string, match: JobMatch): string {
+  const via = match.matched?.[label]?.trim();
+  const held =
+    via && via.toLowerCase() !== label.toLowerCase() ? ` ${via} is on file and does not count.` : "";
+  const germanMedical = isGermanMedicalRequirement(label);
+  if (match.expired.includes(label)) {
+    return germanMedical
+      ? `${label} is expired. Upload a current G31 / Tauchtauglichkeit certificate before applying.`
+      : `${label} is expired. Upload a renewed ${label} before applying.`;
+  }
+  if (match.missing.includes(label)) {
+    return germanMedical
+      ? `${label} is missing. Upload a current G31 / Tauchtauglichkeit certificate before applying.`
+      : `${label} is missing. Upload a current ${label} before applying.`;
+  }
+  if (germanMedical) {
+    return `${label} blocks this application.${held} An HSE, OEUK, OGUK, or foreign hospital diving medical does not satisfy a German G31. Upload a current G31 / Tauchtauglichkeit certificate before applying.`;
+  }
+  return `${label} blocks this application.${held} Upload a certificate that clearly matches ${label} before applying.`;
 }
 
 export function applyBlockReason(match: JobMatch, job?: Pick<PublicJob, "applyEmail">) {
@@ -293,16 +334,70 @@ export function applyBlockReason(match: JobMatch, job?: Pick<PublicJob, "applyEm
     return "Not sent. No contractor inbox on file for this campaign.";
   }
   if (!match.open) return "This campaign has closed or has no contractor inbox.";
-  if (match.expired.length) {
-    return `Not sent. Required tickets expired: ${match.expired.join(", ")}. Renew those first.`;
-  }
-  if (match.missing.length) {
-    return `Not sent. Required tickets missing: ${match.missing.join(", ")}. Add current scans first.`;
-  }
-  if (match.needsReview.length) {
-    return `Not sent. These tickets need review before apply: ${match.needsReview.join(", ")}.`;
-  }
+  const sentences = requirementBlockSentences(match);
+  if (sentences.length) return `Not sent. ${finishSentences(sentences)}`;
   return null;
+}
+
+/** What Hermes should quote. When apply would reject, this is not a score and not a strong fit. */
+export function toHermesMatchView(match: JobMatch, job?: Pick<PublicJob, "applyEmail">) {
+  const reason = formatMatchReason(match);
+  const blocker = applyBlockReason(match, job);
+  const tickets = {
+    current: match.have,
+    missing: match.missing,
+    expired: match.expired,
+    needsReview: match.needsReview,
+    unknownExpiry: match.unknownExpiry,
+  };
+  if (!match.canApply) {
+    const sayToDiver = blocker ?? reason;
+    return {
+      canApply: false as const,
+      fit: "not_ready" as const,
+      score: null,
+      strongFit: false as const,
+      offerApply: false as const,
+      askForConfirmation: false as const,
+      blocker,
+      sayToDiver,
+      ...tickets,
+    };
+  }
+  const fitLabel = match.verdict === "strong" ? "strong" : match.verdict;
+  return {
+    canApply: true as const,
+    fit: fitLabel,
+    score: match.score,
+    strongFit: match.verdict === "strong",
+    offerApply: true as const,
+    askForConfirmation: true as const,
+    blocker: null,
+    sayToDiver: `${fitLabel} fit (score ${match.score}). ${reason} They can apply after a clear yes.`,
+    ...tickets,
+  };
+}
+
+const APPLY_REPLY_CONTRADICTION =
+  /strong fit|perfect fit|score\s*100|confirm you want to apply|want to apply|shall I apply|should I apply|ready to apply|application sent/i;
+
+export function applyReplyContradictsBlock(text: string) {
+  return APPLY_REPLY_CONTRADICTION.test(text);
+}
+
+/** Keep the chat reply aligned with apply gating when the model invents a perfect fit or a second send. */
+export function reconcileApplyReply(
+  text: string,
+  signals: {
+    sent?: boolean;
+    alreadyAppliedMessage?: string | null;
+    blockedMessage?: string | null;
+  },
+) {
+  if (signals.sent) return text;
+  if (signals.alreadyAppliedMessage) return signals.alreadyAppliedMessage;
+  if (signals.blockedMessage && applyReplyContradictsBlock(text)) return signals.blockedMessage;
+  return text;
 }
 
 /** Company careers inbox only — never falls back to hello@. */
@@ -362,25 +457,218 @@ function rowToPublicJob(row: JobRow): PublicJob {
   };
 }
 
-export async function loadAppliedJobIds(supabase: SupabaseClient, diverId: string) {
-  const { data } = await supabase
+export const APPLY_CLAIM_WINDOW_MS = 10 * 60 * 1000;
+
+export type JobApplicationRecord = {
+  jobId: string;
+  company: string | null;
+  appliedAt: string;
+  ok: boolean;
+  phase: "claim" | "sent" | "failed" | "unknown";
+  claimId: string | null;
+};
+
+export function companyNameFromJobTitle(title: string) {
+  const trimmed = title.trim();
+  const parts = trimmed.split(/\s+[—–-]\s+/);
+  const after = parts.length > 1 ? parts.slice(1).join(" - ").trim() : trimmed;
+  const company = after.split("(")[0]?.trim() ?? trimmed;
+  return company || trimmed;
+}
+
+export function formatAppliedOn(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(date);
+}
+
+export function alreadyAppliedMessage(company: string, appliedAt: string) {
+  const name = company.trim() || "this company";
+  return `You already applied to ${name} on ${formatAppliedOn(appliedAt)}.`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value) return null;
+  if (typeof value === "string") {
+    try {
+      return asRecord(JSON.parse(value));
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value === "object") return value as Record<string, unknown>;
+  return null;
+}
+
+export function parseJobApplicationRow(row: {
+  input: unknown;
+  output: unknown;
+  created_at?: string | null;
+}): JobApplicationRecord | null {
+  const input = asRecord(row.input);
+  if (!input || typeof input.jobId !== "string" || !input.jobId) return null;
+  const output = asRecord(row.output) ?? {};
+  const phaseRaw = typeof input.phase === "string" ? input.phase : typeof output.phase === "string" ? output.phase : null;
+  const phase =
+    phaseRaw === "claim" || phaseRaw === "sent" || phaseRaw === "failed" ? phaseRaw : "unknown";
+  const company =
+    typeof input.company === "string" && input.company.trim()
+      ? input.company.trim()
+      : typeof input.title === "string"
+        ? companyNameFromJobTitle(input.title)
+        : null;
+  const ok = output.ok === true && phase !== "claim" && phase !== "failed";
+  return {
+    jobId: input.jobId,
+    company,
+    appliedAt: row.created_at ?? new Date(0).toISOString(),
+    ok,
+    phase: ok ? "sent" : phase,
+    claimId: typeof input.claimId === "string" ? input.claimId : null,
+  };
+}
+
+export function latestSuccessfulApplication(rows: JobApplicationRecord[], jobId: string) {
+  return rows
+    .filter((row) => row.ok && row.jobId === jobId)
+    .sort((a, b) => b.appliedAt.localeCompare(a.appliedAt))[0] ?? null;
+}
+
+export function existingApplicationMessage(
+  rows: JobApplicationRecord[],
+  jobId: string,
+  companyFallback: string,
+) {
+  const success = latestSuccessfulApplication(rows, jobId);
+  if (!success) return null;
+  return alreadyAppliedMessage(success.company || companyFallback, success.appliedAt);
+}
+
+function compareClaims(a: JobApplicationRecord, b: JobApplicationRecord) {
+  const byTime = a.appliedAt.localeCompare(b.appliedAt);
+  if (byTime !== 0) return byTime;
+  return (a.claimId ?? "").localeCompare(b.claimId ?? "");
+}
+
+export function activeApplyClaims(rows: JobApplicationRecord[], jobId: string, now = new Date()) {
+  const forJob = rows.filter((row) => row.jobId === jobId);
+  const failedClaimIds = new Set(
+    forJob.filter((row) => row.phase === "failed" && row.claimId).map((row) => row.claimId),
+  );
+  const windowStart = now.getTime() - APPLY_CLAIM_WINDOW_MS;
+  return forJob.filter((row) => {
+    if (row.phase !== "claim" || !row.claimId) return false;
+    if (failedClaimIds.has(row.claimId)) return false;
+    const at = new Date(row.appliedAt).getTime();
+    return !Number.isNaN(at) && at >= windowStart;
+  });
+}
+
+/** Only the earliest in-flight claim for this diver+job may send. */
+export function claimMaySend(
+  rows: JobApplicationRecord[],
+  jobId: string,
+  claimId: string,
+  now = new Date(),
+) {
+  const active = activeApplyClaims(rows, jobId, now);
+  if (active.length === 0) return true;
+  const winner = [...active].sort(compareClaims)[0]!;
+  return winner.claimId === claimId;
+}
+
+export function competingClaimMessage(
+  rows: JobApplicationRecord[],
+  jobId: string,
+  claimId: string,
+  companyFallback: string,
+  now = new Date(),
+) {
+  const earlier = activeApplyClaims(rows, jobId, now)
+    .filter((row) => row.claimId !== claimId)
+    .sort(compareClaims)[0];
+  if (!earlier) return alreadyAppliedMessage(companyFallback, now.toISOString());
+  return alreadyAppliedMessage(earlier.company || companyFallback, earlier.appliedAt);
+}
+
+const jobApplyLocks = new Map<string, Promise<void>>();
+
+/** Serialize apply attempts for one diver+job inside this server instance. */
+export function withJobApplyLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = jobApplyLocks.get(key) ?? Promise.resolve();
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => gate);
+  jobApplyLocks.set(key, tail);
+  return previous
+    .catch(() => undefined)
+    .then(run)
+    .finally(() => {
+      release();
+      if (jobApplyLocks.get(key) === tail) jobApplyLocks.delete(key);
+    });
+}
+
+export async function loadJobApplicationRows(supabase: SupabaseClient, diverId: string) {
+  const { data, error } = await supabase
     .from("ai_interactions")
-    .select("input")
+    .select("input, output, created_at")
     .eq("actor_id", diverId)
     .eq("feature", "hermes_apply_job")
     .order("created_at", { ascending: false })
-    .limit(50);
-  const ids = new Set<string>();
-  for (const row of data ?? []) {
-    try {
-      const parsed = typeof row.input === "string" ? JSON.parse(row.input) : row.input;
-      const jobId = parsed && typeof parsed === "object" ? (parsed as { jobId?: string }).jobId : null;
-      if (jobId) ids.add(jobId);
-    } catch {
-      // Ignore malformed audit rows.
-    }
+    .limit(200);
+  if (error) {
+    console.error("Failed to load job applications:", error.message);
+    return [];
   }
-  return ids;
+  return (data ?? [])
+    .map((row) => parseJobApplicationRow(row))
+    .filter((row): row is JobApplicationRecord => row !== null);
+}
+
+export async function loadAppliedJobIds(supabase: SupabaseClient, diverId: string) {
+  const rows = await loadJobApplicationRows(supabase, diverId);
+  return new Set(rows.filter((row) => row.ok).map((row) => row.jobId));
+}
+
+export async function recordHermesJobApplication(
+  supabase: SupabaseClient,
+  input: {
+    actorId: string;
+    jobId: string;
+    title: string;
+    company: string;
+    to?: string | null;
+    phase: "claim" | "sent" | "failed";
+    claimId: string;
+    output: Record<string, unknown>;
+  },
+) {
+  const { error } = await supabase.from("ai_interactions").insert({
+    actor_id: input.actorId,
+    feature: "hermes_apply_job",
+    input: JSON.stringify({
+      jobId: input.jobId,
+      title: input.title,
+      company: input.company,
+      to: input.to ?? null,
+      phase: input.phase,
+      claimId: input.claimId,
+    }),
+    output: { ...input.output, phase: input.phase },
+  });
+  if (error) {
+    console.error("hermes_apply_job record failed:", error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function loadOpenJobs(supabase?: SupabaseClient | null, now = new Date()): Promise<PublicJob[]> {
