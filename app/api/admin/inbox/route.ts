@@ -3,7 +3,7 @@ import { inboxApiMessage, authorizeInboxRequest, readInbox } from "@/lib/inbox-s
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 15;
+export const maxDuration = 30;
 
 /** Read-only hello@ inbox. Admin session or INBOX_READ_TOKEN. Cannot send mail. */
 export async function GET(req: Request) {
@@ -23,6 +23,7 @@ export async function GET(req: Request) {
     configured: result.configured,
     stale: result.stale,
     warning: result.warning,
+    reason: result.reason,
     messages: result.messages.map(inboxApiMessage),
   });
 }

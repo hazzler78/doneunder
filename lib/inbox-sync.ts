@@ -1,3 +1,4 @@
+import { imapFailureFrom } from "@/lib/inbox-failure";
 import {
   INBOX_FETCH_LIMIT,
   INBOX_MIGRATION_HINT,
@@ -23,6 +24,8 @@ export type InboxSyncResult = {
   configured: boolean;
   stale: boolean;
   warning: string | null;
+  /** Safe diagnostic for admins. Never includes the mailbox password. */
+  reason: string | null;
   messages: StoredInboxMessage[];
 };
 
@@ -55,7 +58,7 @@ export async function syncInbox(input: {
   const limit = input.limit ?? INBOX_FETCH_LIMIT;
   if (!input.mailbox) {
     const messages = await input.cache.listRecent(limit);
-    return { configured: false, stale: false, warning: IMAP_NOT_CONFIGURED, messages };
+    return { configured: false, stale: false, warning: IMAP_NOT_CONFIGURED, reason: null, messages };
   }
 
   try {
@@ -68,6 +71,7 @@ export async function syncInbox(input: {
         configured: true,
         stale: false,
         warning: cacheWarning(error),
+        reason: cacheWarning(error),
         messages: fetched.messages,
       };
     }
@@ -75,14 +79,17 @@ export async function syncInbox(input: {
       configured: true,
       stale: false,
       warning: null,
+      reason: null,
       messages: await listOrEmpty(input.cache, limit, fetched.messages),
     };
   } catch (error) {
-    console.error("[admin-inbox] refresh failed");
+    const failure = imapFailureFrom(error);
+    console.error("[admin-inbox] refresh failed", failure.log);
     return {
       configured: true,
       stale: true,
       warning: publicImapError(error),
+      reason: failure.reason,
       messages: await listOrEmpty(input.cache, limit, []),
     };
   }
@@ -100,8 +107,8 @@ export async function markCachedMessageSeen(input: {
     await withTimeout(input.mailbox.markSeen(input.message.imapUid), input.timeoutMs ?? 4_000);
     await input.cache.setUnread(input.message.imapUid, input.message.uidValidity, false);
     return { ...input.message, unread: false };
-  } catch {
-    console.error("[admin-inbox] could not mark message seen");
+  } catch (error) {
+    console.error("[admin-inbox] could not mark message seen", imapFailureFrom(error).log);
     return input.message;
   }
 }

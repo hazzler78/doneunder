@@ -6,6 +6,7 @@ import { readInbox } from "@/lib/inbox-service";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+export const maxDuration = 30;
 
 export const metadata: Metadata = {
   title: "Inbox | doneunder.ai",
@@ -47,6 +48,7 @@ export default async function AdminInboxPage() {
         </p>
       </div>
       {result.warning ? <p className="text-sm text-warning">{result.warning}</p> : null}
+      {result.reason ? <p className="font-mono text-xs text-muted-foreground">{result.reason}</p> : null}
       {result.messages.length === 0 ? (
         <p className="text-sm text-muted-foreground">No messages in the saved inbox yet.</p>
       ) : (

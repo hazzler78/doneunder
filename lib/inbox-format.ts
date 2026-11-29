@@ -4,7 +4,8 @@ import { OUTREACH_LIMITS, normalizeOutreachEmail } from "@/lib/outreach-mail";
 export const ONECOM_IMAP_HOST = "imap.one.com";
 export const ONECOM_IMAP_PORT = 993;
 export const INBOX_FETCH_LIMIT = 50;
-export const INBOX_TIMEOUT_MS = 8_000;
+/** Long enough for a serverless cold start plus the TLS handshake to imap.one.com. */
+export const INBOX_TIMEOUT_MS = 18_000;
 export const INBOX_SOURCE_MAX_BYTES = 48 * 1024;
 export const INBOX_BODY_MAX_CHARS = 50_000;
 export const INBOX_API_TEXT_MAX_CHARS = 8_000;

@@ -1,5 +1,6 @@
 import "server-only";
 import { ImapFlow, type FetchMessageObject } from "imapflow";
+import { describeImapFailure, ImapReadError } from "@/lib/inbox-failure";
 import {
   INBOX_SOURCE_MAX_BYTES,
   ONECOM_IMAP_HOST,
@@ -58,17 +59,20 @@ class OneComMailbox implements InboxMailbox {
       host: ONECOM_IMAP_HOST,
       port: ONECOM_IMAP_PORT,
       secure: true,
+      // one.com's certificate is for imap.one.com. ImapFlow sends this as the TLS SNI name.
+      servername: ONECOM_IMAP_HOST,
       auth: { user: this.user, pass: this.password },
       logger: false,
       logRaw: false,
       disableAutoIdle: true,
-      connectionTimeout: 8_000,
-      greetingTimeout: 8_000,
-      socketTimeout: 8_000,
+      connectionTimeout: 15_000,
+      greetingTimeout: 15_000,
+      socketTimeout: 20_000,
       clientInfo: { name: "doneunder-inbox", version: "1" },
     });
-    client.on("error", () => {
-      // The awaited command rejects. Ignore the late socket error.
+    let socketError: unknown;
+    client.on("error", (error: unknown) => {
+      socketError = socketError ?? error;
     });
     try {
       await client.connect();
@@ -79,7 +83,13 @@ class OneComMailbox implements InboxMailbox {
         lock.release();
       }
     } catch (error) {
-      throw sanitizeImapFailure(error, this.password);
+      const failure = describeImapFailure(preferImapError(error, socketError), {
+        host: ONECOM_IMAP_HOST,
+        port: ONECOM_IMAP_PORT,
+        secrets: [this.password],
+      });
+      console.error("[admin-inbox] connection failed", failure.log);
+      throw new ImapReadError(failure);
     } finally {
       try {
         await client.logout();
@@ -88,6 +98,20 @@ class OneComMailbox implements InboxMailbox {
       }
     }
   }
+}
+
+function preferImapError(thrown: unknown, socketError: unknown): unknown {
+  if (!socketError) return thrown;
+  const authenticated =
+    thrown && typeof thrown === "object" && (thrown as { authenticationFailed?: boolean }).authenticationFailed === true;
+  if (authenticated) return thrown;
+  const message = thrown instanceof Error ? thrown.message : "";
+  const code =
+    socketError && typeof socketError === "object" ? (socketError as { code?: unknown }).code : undefined;
+  if (typeof code === "string" && code && /socket closed|unexpected close|ECONNRESET|^$/i.test(message)) {
+    return socketError;
+  }
+  return thrown;
 }
 
 async function messageFromFetch(item: FetchMessageObject, uidValidity: number): Promise<StoredInboxMessage | null> {
@@ -106,15 +130,3 @@ async function messageFromFetch(item: FetchMessageObject, uidValidity: number): 
   }
 }
 
-function sanitizeImapFailure(error: unknown, password: string): Error {
-  const raw = error instanceof Error ? error.message : "IMAP failed";
-  const redacted = password ? raw.split(password).join("[redacted]") : raw;
-  if (/auth|login|credential|authentication/i.test(redacted)) {
-    return new Error("IMAP login failed");
-  }
-  if (/timed out|timeout|ETIMEOUT/i.test(redacted)) {
-    return new Error("IMAP timed out");
-  }
-  console.error("[admin-inbox] connection failed");
-  return new Error("Could not read the mailbox");
-}
