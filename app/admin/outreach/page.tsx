@@ -1,0 +1,112 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { OutreachComposer } from "@/app/admin/outreach/outreach-composer";
+import { requireAdmin } from "@/lib/admin-access";
+import { outreachDeliveryDecision } from "@/lib/outreach-mail";
+import { listOutreachHistory, type OutreachHistoryRow } from "@/lib/outreach-send";
+
+export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = {
+  title: "Outreach | doneunder.ai",
+  robots: { index: false, follow: false },
+};
+
+function formatWhen(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("en-GB", { timeZone: "Europe/Berlin", hour12: false });
+}
+
+function historyHint(error: string) {
+  if (/outreach_emails|schema cache|does not exist|relation/i.test(error)) {
+    return "Apply supabase/migrations/027_outreach_emails.sql in the Supabase SQL editor, then reload this page.";
+  }
+  return "The send log could not be loaded. Sends are unchanged.";
+}
+
+export default async function AdminOutreachPage() {
+  const admin = await requireAdmin();
+  if (!admin.ok) {
+    if (admin.status === 401) redirect(`/login?next=${encodeURIComponent("/admin/outreach")}`);
+    notFound();
+  }
+
+  const history = await listOutreachHistory();
+  const liveSendAvailable = outreachDeliveryDecision(false).mode === "send";
+
+  return (
+    <main className="mx-auto w-full max-w-5xl space-y-10 px-4 py-10">
+      <div className="space-y-2">
+        <p className="text-sm text-muted-foreground">
+          <Link href="/dashboard/admin" className="underline">
+            Admin
+          </Link>
+        </p>
+        <h1 className="text-3xl font-bold">Personal outreach</h1>
+        <p className="max-w-3xl text-sm text-muted-foreground">
+          One email per person, from Mikael Söderberg &lt;hello@doneunder.ai&gt;, with replies to hello@doneunder.ai.
+          A shared template can use {"{{name}}"}. Leave a person&apos;s own subject or body blank to use the template.
+        </p>
+      </div>
+
+      <OutreachComposer liveSendAvailable={liveSendAvailable} />
+      <History rows={history.rows} error={history.error} />
+    </main>
+  );
+}
+
+function History({ rows, error }: { rows: OutreachHistoryRow[]; error: string | null }) {
+  return (
+    <section className="space-y-3">
+      <h2 className="text-xl font-semibold">Send history</h2>
+      {error ? (
+        <p className="text-sm text-warning">
+          {historyHint(error)} <span className="text-muted-foreground">{error}</span>
+        </p>
+      ) : null}
+      {rows.length === 0 && !error ? (
+        <p className="text-sm text-muted-foreground">No outreach attempts yet.</p>
+      ) : null}
+      {rows.length > 0 ? (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr className="border-b text-left">
+                <th className="py-2 pr-3">When (Berlin)</th>
+                <th className="pr-3">Campaign</th>
+                <th className="pr-3">To</th>
+                <th className="pr-3">Subject</th>
+                <th className="pr-3">Status</th>
+                <th>Resend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id} className="border-b align-top">
+                  <td className="py-2 pr-3 whitespace-nowrap">{formatWhen(row.created_at)}</td>
+                  <td className="pr-3">{row.campaign}</td>
+                  <td className="pr-3">
+                    {row.to_name ? `${row.to_name} ` : ""}
+                    <span className="text-muted-foreground">{row.to_email}</span>
+                  </td>
+                  <td className="max-w-xs pr-3">
+                    <div>{row.subject}</div>
+                    <details className="mt-1">
+                      <summary className="cursor-pointer text-muted-foreground">Body</summary>
+                      <pre className="mt-1 max-w-md whitespace-pre-wrap font-sans text-xs">{row.body}</pre>
+                    </details>
+                    {row.error ? <p className="mt-1 text-xs text-warning">{row.error}</p> : null}
+                  </td>
+                  <td className="pr-3">{row.status}</td>
+                  <td className="font-mono text-xs">{row.resend_id ?? "–"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
+  );
+}
