@@ -48,6 +48,8 @@ copy .env.example .env.local
 
 Hermes agent integration guide: `docs/hermes-diver-profile.md`
 
+MCP connector for agent tools (inbox, outreach drafts, diver and job search): `docs/mcp-connector.md`
+
 Hiring research and apply policy (read before adding ATS / company portal / CV blast): `docs/hiring-and-apply.md`
 
 1. Run database SQL in Supabase:

@@ -2,10 +2,12 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { OutreachComposer } from "@/app/admin/outreach/outreach-composer";
+import { PendingDrafts } from "@/app/admin/outreach/pending-drafts";
 import { requireAdmin } from "@/lib/admin-access";
 import { inboxHitsForOutreach, loadOutreachReply } from "@/lib/inbox-service";
 import type { MailLink } from "@/lib/inbox-format";
 import { outreachDeliveryDecision } from "@/lib/outreach-mail";
+import { getOutreachDraft, listPendingOutreachDrafts } from "@/lib/outreach-drafts";
 import { listOutreachHistory, type OutreachHistoryRow } from "@/lib/outreach-send";
 
 export const dynamic = "force-dynamic";
@@ -31,7 +33,7 @@ function historyHint(error: string) {
 export default async function AdminOutreachPage({
   searchParams,
 }: {
-  searchParams: Promise<{ replyUid?: string }>;
+  searchParams: Promise<{ replyUid?: string; draft?: string }>;
 }) {
   const admin = await requireAdmin();
   if (!admin.ok) {
@@ -40,9 +42,11 @@ export default async function AdminOutreachPage({
   }
 
   const query = await searchParams;
-  const [history, prefill] = await Promise.all([
+  const [history, prefill, drafts, loadedDraft] = await Promise.all([
     listOutreachHistory(),
     query.replyUid ? loadOutreachReply(query.replyUid) : Promise.resolve(null),
+    listPendingOutreachDrafts(),
+    query.draft ? getOutreachDraft(query.draft) : Promise.resolve(null),
   ]);
   const inboxHits = await inboxHitsForOutreach(history.rows);
   const liveSendAvailable = outreachDeliveryDecision(false).mode === "send";
@@ -65,7 +69,22 @@ export default async function AdminOutreachPage({
         </p>
       </div>
 
-      <OutreachComposer liveSendAvailable={liveSendAvailable} prefill={prefill} />
+      <PendingDrafts drafts={drafts} />
+      <OutreachComposer
+        liveSendAvailable={liveSendAvailable}
+        prefill={loadedDraft ? null : prefill}
+        draft={
+          loadedDraft && loadedDraft.status === "pending"
+            ? {
+                id: loadedDraft.id,
+                campaign: loadedDraft.campaign,
+                subject: loadedDraft.subject,
+                body: loadedDraft.body,
+                recipients: loadedDraft.recipients,
+              }
+            : null
+        }
+      />
       <History rows={history.rows} error={history.error} inboxHits={inboxHits} />
     </main>
   );
