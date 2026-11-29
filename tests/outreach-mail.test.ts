@@ -380,4 +380,42 @@ describe("outreach batch", () => {
     assert.equal(box.sent.length, 0);
     assert.equal(box.rows[0]?.status, "skipped");
   });
+
+  it("sets one recipient and reply headers without a shared To", async () => {
+    const box = harness();
+    const remembered: { logId: string; rfcMessageId: string; inReplyTo: string | null }[] = [];
+    box.deps.rememberMessageId = async (input) => {
+      remembered.push(input);
+    };
+    const result = await runOutreachBatch(
+      {
+        ...base,
+        reply: {
+          toEmail: "anna@dive.test",
+          inReplyTo: "<reply-1@dive.test>",
+          references: "<outreach.old@doneunder.ai> <reply-1@dive.test>",
+        },
+        recipients: [
+          { email: "anna@dive.test", name: "Anna" },
+          { email: "bo@dive.test", name: "Bo" },
+        ],
+      },
+      box.deps,
+    );
+    assert.deepEqual(
+      result.results.map((item) => item.status),
+      ["sent", "sent"],
+    );
+    assert.deepEqual(
+      box.sent.map((message) => message.to),
+      ["anna@dive.test", "bo@dive.test"],
+    );
+    assert.equal(box.sent[0]?.headers?.["In-Reply-To"], "<reply-1@dive.test>");
+    assert.match(box.sent[0]?.headers?.["Message-ID"] ?? "", /^<outreach\.[0-9a-f-]+@doneunder\.ai>$/i);
+    assert.equal(box.sent[1]?.headers?.["In-Reply-To"], undefined);
+    assert.equal(box.sent[0]?.to.includes(","), false);
+    assert.equal(remembered.length, 2);
+    assert.equal(remembered[0]?.inReplyTo, "<reply-1@dive.test>");
+    assert.equal(remembered[1]?.inReplyTo, null);
+  });
 });

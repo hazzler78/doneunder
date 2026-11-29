@@ -72,6 +72,13 @@ export type OutreachTransportMessage = {
   subject: string;
   text: string;
   html: string;
+  headers?: Record<string, string>;
+};
+
+export type OutreachReplyHeaders = {
+  toEmail: string;
+  inReplyTo: string;
+  references?: string | null;
 };
 
 export type OutreachSendDeps = {
@@ -81,7 +88,13 @@ export type OutreachSendDeps = {
   checkHelloGuard: (input: { to: string; subject: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
   approveSameDayHello: (to: string) => Promise<void>;
   recordHelloSent: (input: { to: string; subject: string; resendId: string }) => Promise<void>;
-  send: (message: OutreachTransportMessage) => Promise<{ id: string }>;
+  rememberMessageId?: (input: {
+    logId: string;
+    rfcMessageId: string;
+    inReplyTo: string | null;
+    references: string | null;
+  }) => Promise<void>;
+  send: (message: OutreachTransportMessage) => Promise<{ id: string; rfcMessageId?: string | null }>;
 };
 
 export type OutreachRecipientResult = {
@@ -239,6 +252,7 @@ export function outreachResendPayload(message: OutreachTransportMessage) {
   if (!EMAIL_RE.test(to) || to.includes(",")) {
     throw new Error("Refusing to send outreach to more than one recipient.");
   }
+  const headers = message.headers && Object.keys(message.headers).length > 0 ? message.headers : undefined;
   return {
     from: OUTREACH_FROM_HEADER,
     to: [to] as [string],
@@ -246,6 +260,7 @@ export function outreachResendPayload(message: OutreachTransportMessage) {
     subject: message.subject,
     text: message.text,
     html: message.html,
+    headers,
   };
 }
 
@@ -343,6 +358,7 @@ export async function runOutreachBatch(
     recipients: OutreachDraftRecipient[];
     dryRun: boolean;
     force: boolean;
+    reply?: OutreachReplyHeaders | null;
   },
   deps: OutreachSendDeps,
 ): Promise<OutreachBatchResult> {
@@ -520,15 +536,26 @@ export async function runOutreachBatch(
         continue;
       }
 
+      const replyForThis =
+        input.reply && normalizeOutreachEmail(input.reply.toEmail) === attempt.toEmail ? input.reply : null;
+      const rfcMessageId = `<outreach.${crypto.randomUUID()}@doneunder.ai>`;
+      const headers: Record<string, string> = { "Message-ID": rfcMessageId };
+      if (replyForThis?.inReplyTo) {
+        headers["In-Reply-To"] = replyForThis.inReplyTo;
+        headers.References = replyForThis.references?.trim() || replyForThis.inReplyTo;
+      }
       let resendId: string;
+      let storedMessageId = rfcMessageId;
       try {
         const sent = await deps.send({
           to: attempt.toEmail,
           subject: attempt.subject,
           text: attempt.text,
           html: attempt.html,
+          headers,
         });
         resendId = sent.id;
+        if (sent.rfcMessageId?.trim()) storedMessageId = sent.rfcMessageId.trim();
       } catch (error) {
         const message = clipError(error instanceof Error ? error.message : "send_failed");
         await deps.updateLog(claimed.id, { status: "failed", error: message, resend_id: null });
@@ -558,6 +585,18 @@ export async function runOutreachBatch(
         });
       } catch (error) {
         console.error("[admin-outreach] sent but hello@ guard record failed", error);
+      }
+      if (deps.rememberMessageId) {
+        try {
+          await deps.rememberMessageId({
+            logId: claimed.id,
+            rfcMessageId: storedMessageId,
+            inReplyTo: replyForThis?.inReplyTo ?? null,
+            references: replyForThis ? headers.References ?? null : null,
+          });
+        } catch (error) {
+          console.error("[admin-outreach] sent but message id was not stored", error);
+        }
       }
       results.push({
         toEmail: attempt.toEmail,

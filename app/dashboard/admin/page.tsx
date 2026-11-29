@@ -22,10 +22,15 @@ export default function AdminDashboardPage() {
           <CardTitle>Personal outreach</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2">
-          <p>Send one-off emails from hello@doneunder.ai and review the send log.</p>
-          <Link href="/admin/outreach" className="underline">
-            Open outreach
-          </Link>
+          <p>Send one-off emails from hello@doneunder.ai, and read replies in the hello@ inbox.</p>
+          <p className="space-x-3">
+            <Link href="/admin/outreach" className="underline">
+              Open outreach
+            </Link>
+            <Link href="/admin/inbox" className="underline">
+              Open inbox
+            </Link>
+          </p>
         </CardContent>
       </Card>
     </div>
