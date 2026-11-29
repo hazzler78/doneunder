@@ -3,6 +3,8 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { OutreachComposer } from "@/app/admin/outreach/outreach-composer";
 import { requireAdmin } from "@/lib/admin-access";
+import { inboxHitsForOutreach, loadOutreachReply } from "@/lib/inbox-service";
+import type { MailLink } from "@/lib/inbox-format";
 import { outreachDeliveryDecision } from "@/lib/outreach-mail";
 import { listOutreachHistory, type OutreachHistoryRow } from "@/lib/outreach-send";
 
@@ -26,22 +28,34 @@ function historyHint(error: string) {
   return "The send log could not be loaded. Sends are unchanged.";
 }
 
-export default async function AdminOutreachPage() {
+export default async function AdminOutreachPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ replyUid?: string }>;
+}) {
   const admin = await requireAdmin();
   if (!admin.ok) {
     if (admin.status === 401) redirect(`/login?next=${encodeURIComponent("/admin/outreach")}`);
     notFound();
   }
 
-  const history = await listOutreachHistory();
+  const query = await searchParams;
+  const [history, prefill] = await Promise.all([
+    listOutreachHistory(),
+    query.replyUid ? loadOutreachReply(query.replyUid) : Promise.resolve(null),
+  ]);
+  const inboxHits = await inboxHitsForOutreach(history.rows);
   const liveSendAvailable = outreachDeliveryDecision(false).mode === "send";
 
   return (
     <main className="mx-auto w-full max-w-5xl space-y-10 px-4 py-10">
       <div className="space-y-2">
-        <p className="text-sm text-muted-foreground">
+        <p className="space-x-3 text-sm text-muted-foreground">
           <Link href="/dashboard/admin" className="underline">
             Admin
+          </Link>
+          <Link href="/admin/inbox" className="underline">
+            Inbox
           </Link>
         </p>
         <h1 className="text-3xl font-bold">Personal outreach</h1>
@@ -51,13 +65,21 @@ export default async function AdminOutreachPage() {
         </p>
       </div>
 
-      <OutreachComposer liveSendAvailable={liveSendAvailable} />
-      <History rows={history.rows} error={history.error} />
+      <OutreachComposer liveSendAvailable={liveSendAvailable} prefill={prefill} />
+      <History rows={history.rows} error={history.error} inboxHits={inboxHits} />
     </main>
   );
 }
 
-function History({ rows, error }: { rows: OutreachHistoryRow[]; error: string | null }) {
+function History({
+  rows,
+  error,
+  inboxHits,
+}: {
+  rows: OutreachHistoryRow[];
+  error: string | null;
+  inboxHits: Map<string, { uid: number; subject: string; reason: MailLink["reason"] }[]>;
+}) {
   return (
     <section className="space-y-3">
       <h2 className="text-xl font-semibold">Send history</h2>
@@ -84,7 +106,7 @@ function History({ rows, error }: { rows: OutreachHistoryRow[]; error: string | 
             </thead>
             <tbody>
               {rows.map((row) => (
-                <tr key={row.id} className="border-b align-top">
+                <tr key={row.id} id={`outreach-${row.id}`} className="border-b align-top">
                   <td className="py-2 pr-3 whitespace-nowrap">{formatWhen(row.created_at)}</td>
                   <td className="pr-3">{row.campaign}</td>
                   <td className="pr-3">
@@ -98,6 +120,14 @@ function History({ rows, error }: { rows: OutreachHistoryRow[]; error: string | 
                       <pre className="mt-1 max-w-md whitespace-pre-wrap font-sans text-xs">{row.body}</pre>
                     </details>
                     {row.error ? <p className="mt-1 text-xs text-warning">{row.error}</p> : null}
+                    {(inboxHits.get(row.id) ?? []).map((hit) => (
+                      <p key={hit.uid} className="mt-1 text-xs">
+                        <Link href={`/admin/inbox/${hit.uid}`} className="underline">
+                          {hit.reason === "message-id" ? "Reply in inbox" : "Same address in inbox"}
+                          {hit.subject ? `: ${hit.subject}` : ""}
+                        </Link>
+                      </p>
+                    ))}
                   </td>
                   <td className="pr-3">{row.status}</td>
                   <td className="font-mono text-xs">{row.resend_id ?? "–"}</td>

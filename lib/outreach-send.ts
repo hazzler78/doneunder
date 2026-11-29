@@ -32,6 +32,11 @@ export type AdminOutreachInput = {
   recipients: OutreachDraftRecipient[];
   dryRun: boolean;
   force: boolean;
+  reply?: {
+    toEmail: string;
+    inReplyTo: string;
+    references?: string | null;
+  } | null;
 };
 
 export type AdminOutreachResponse = OutreachBatchResult & {
@@ -104,10 +109,24 @@ function supabaseDeps(
         resendId,
       });
     },
+    async rememberMessageId({ logId, rfcMessageId, inReplyTo, references }) {
+      const { error } = await supabase.from("outreach_message_ids").upsert(
+        {
+          outreach_email_id: logId,
+          rfc_message_id: rfcMessageId,
+          in_reply_to: inReplyTo,
+          references_header: references,
+        },
+        { onConflict: "outreach_email_id" },
+      );
+      if (error) throw new Error(error.message);
+    },
   };
 }
 
-export function createResendOutreachSender(): (message: OutreachTransportMessage) => Promise<{ id: string }> {
+export function createResendOutreachSender(): (
+  message: OutreachTransportMessage,
+) => Promise<{ id: string; rfcMessageId?: string | null }> {
   assertRealOutreachSendAllowed();
   const key = stripQuotes(process.env.RESEND_API_KEY || "");
   if (!key) throw new Error("email_not_configured");
@@ -118,7 +137,15 @@ export function createResendOutreachSender(): (message: OutreachTransportMessage
     if (error) throw new Error(error.message);
     const id = data?.id;
     if (!id) throw new Error("Resend did not return an id.");
-    return { id };
+    let rfcMessageId = message.headers?.["Message-ID"] ?? null;
+    try {
+      const fetched = await resend.emails.get(id);
+      const messageId = fetched.data?.message_id?.trim();
+      if (messageId) rfcMessageId = messageId;
+    } catch {
+      // The send already succeeded. Keep the Message-ID we set on the payload.
+    }
+    return { id, rfcMessageId };
   };
 }
 

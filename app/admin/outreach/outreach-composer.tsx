@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
+import type { OutreachReplyPrefill } from "@/lib/inbox-format";
 import {
   OUTREACH_FROM_HEADER,
   OUTREACH_LIMITS,
@@ -42,14 +43,25 @@ function rowIsBlank(row: Row) {
   return !row.email.trim() && !row.name.trim() && !row.subject.trim() && !row.body.trim();
 }
 
-export function OutreachComposer({ liveSendAvailable }: { liveSendAvailable: boolean }) {
+export function OutreachComposer({
+  liveSendAvailable,
+  prefill = null,
+}: {
+  liveSendAvailable: boolean;
+  prefill?: OutreachReplyPrefill | null;
+}) {
   const router = useRouter();
   const nextKey = useRef(2);
   const inflight = useRef(false);
-  const [campaign, setCampaign] = useState("");
-  const [subjectTemplate, setSubjectTemplate] = useState("");
-  const [bodyTemplate, setBodyTemplate] = useState("");
-  const [rows, setRows] = useState<Row[]>([blankRow("row-1")]);
+  const replyRef = useRef(prefill);
+  const [campaign, setCampaign] = useState(prefill?.campaign ?? "");
+  const [subjectTemplate, setSubjectTemplate] = useState(prefill?.subject ?? "");
+  const [bodyTemplate, setBodyTemplate] = useState(prefill?.body ?? "");
+  const [rows, setRows] = useState<Row[]>([
+    prefill?.email
+      ? { ...blankRow("row-1"), email: prefill.email, name: prefill.name }
+      : blankRow("row-1"),
+  ]);
   const [paste, setPaste] = useState("");
   const [dryRun, setDryRun] = useState(true);
   const [force, setForce] = useState(false);
@@ -120,6 +132,13 @@ export function OutreachComposer({ liveSendAvailable }: { liveSendAvailable: boo
           dryRun: willDryRun,
           force,
           confirm: true,
+          reply: replyRef.current?.inReplyTo
+            ? {
+                toEmail: replyRef.current.email,
+                inReplyTo: replyRef.current.inReplyTo,
+                references: replyRef.current.references ?? "",
+              }
+            : undefined,
         }),
       });
       const data = (await response.json().catch(() => null)) as
@@ -145,6 +164,12 @@ export function OutreachComposer({ liveSendAvailable }: { liveSendAvailable: boo
 
   return (
     <div className="space-y-8">
+      {prefill ? (
+        <p className="text-sm text-muted-foreground">
+          Replying to {prefill.name ? `${prefill.name} ` : ""}
+          &lt;{prefill.email}&gt;. The preview still has to be confirmed before anything is sent.
+        </p>
+      ) : null}
       <section className="space-y-3">
         <h2 className="text-xl font-semibold">1. Write</h2>
         <label className="block space-y-1 text-sm">

@@ -22,6 +22,13 @@ const requestSchema = z.object({
   dryRun: z.boolean().optional().default(true),
   force: z.boolean().optional().default(false),
   confirm: z.literal(true),
+  reply: z
+    .object({
+      toEmail: z.string().max(400),
+      inReplyTo: z.string().max(998),
+      references: z.string().max(4000).optional().default(""),
+    })
+    .optional(),
 });
 
 function clientError(error: unknown): { status: number; error: string } {
@@ -69,6 +76,7 @@ export async function POST(req: Request) {
       recipients: parsed.data.recipients,
       dryRun: parsed.data.dryRun,
       force: parsed.data.force,
+      reply: parsed.data.reply,
     });
 
     return NextResponse.json({

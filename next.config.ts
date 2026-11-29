@@ -13,7 +13,7 @@ function supabaseHostname() {
 const supabaseHost = supabaseHostname();
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["unpdf", "@napi-rs/canvas", "pdf-parse", "tesseract.js"],
+  serverExternalPackages: ["unpdf", "@napi-rs/canvas", "pdf-parse", "tesseract.js", "imapflow", "mailparser"],
   experimental: {
     serverActions: {
       bodySizeLimit: "8mb",
