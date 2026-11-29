@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export default function AdminDashboardPage() {
@@ -15,6 +16,17 @@ export default function AdminDashboardPage() {
           <CardTitle>Forum Moderation</CardTitle>
         </CardHeader>
         <CardContent>Manage reports, category rules, and moderator actions.</CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>Personal outreach</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <p>Send one-off emails from hello@doneunder.ai and review the send log.</p>
+          <Link href="/admin/outreach" className="underline">
+            Open outreach
+          </Link>
+        </CardContent>
       </Card>
     </div>
   );

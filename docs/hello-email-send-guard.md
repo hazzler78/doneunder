@@ -15,6 +15,7 @@ Any Resend send that uses hello@ as the From address, including:
 | Job alerts | `job_alert` |
 | Publish / CV nudges | `publish_nudge` |
 | Stuck-diver ops alerts | `stuck_divers_alert` |
+| Admin personal outreach (`/admin/outreach`) | `admin_outreach` |
 
 Mail that truly sends as `gareth@doneunder.ai` (or another personal `@doneunder.ai` From) is **not** gated.
 

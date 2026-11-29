@@ -150,6 +150,21 @@ async function logBlockedAttempt(input: {
  * unless Mikael approved (env allowlist or hello_outbound_approvals row).
  */
 export async function assertCanSendHelloEmail(input: HelloOutboundMeta): Promise<HelloGuardDecision> {
+  return decideHelloEmailSend(input, true);
+}
+
+/**
+ * Same decision as assertCanSendHelloEmail, without writing a hello_outbound_blocks row.
+ * Used by admin outreach dry runs so a rehearsal does not look like a blocked send.
+ */
+export async function inspectHelloEmailAllowance(input: HelloOutboundMeta): Promise<HelloGuardDecision> {
+  return decideHelloEmailSend(input, false);
+}
+
+async function decideHelloEmailSend(
+  input: HelloOutboundMeta,
+  logBlock: boolean,
+): Promise<HelloGuardDecision> {
   if (!isHelloPlatformFrom(input.from)) {
     return { ok: true, skipped: true, reason: "not_hello_from" };
   }
@@ -178,14 +193,16 @@ export async function assertCanSendHelloEmail(input: HelloOutboundMeta): Promise
     approved = envAllow.has(recipient) || (await hasDbApproval(recipient, dayBerlin));
   } catch (error) {
     console.error("[hello-email-guard] lookup failed", error);
-    await logBlockedAttempt({
-      recipient,
-      dayBerlin,
-      subject: input.subject,
-      feature: input.feature,
-      reason: HELLO_GUARD_UNAVAILABLE,
-      priorCount: 0,
-    });
+    if (logBlock) {
+      await logBlockedAttempt({
+        recipient,
+        dayBerlin,
+        subject: input.subject,
+        feature: input.feature,
+        reason: HELLO_GUARD_UNAVAILABLE,
+        priorCount: 0,
+      });
+    }
     return {
       ok: false,
       error: HELLO_GUARD_UNAVAILABLE,
@@ -195,14 +212,16 @@ export async function assertCanSendHelloEmail(input: HelloOutboundMeta): Promise
   }
 
   if (!approved) {
-    await logBlockedAttempt({
-      recipient,
-      dayBerlin,
-      subject: input.subject,
-      feature: input.feature,
-      reason: HELLO_SAME_DAY_BLOCKED,
-      priorCount,
-    });
+    if (logBlock) {
+      await logBlockedAttempt({
+        recipient,
+        dayBerlin,
+        subject: input.subject,
+        feature: input.feature,
+        reason: HELLO_SAME_DAY_BLOCKED,
+        priorCount,
+      });
+    }
     return {
       ok: false,
       error: HELLO_SAME_DAY_BLOCKED,
