@@ -724,6 +724,20 @@ export function isReviewPlaceholder(title: string) {
   return title.trim().toLowerCase().startsWith(REVIEW_TITLE.toLowerCase());
 }
 
+/**
+ * Words that show up in course titles ("Helicopter Landing Officer", "Basic Safety").
+ * A Title Case phrase that uses one of these is a certificate, not a holder's name.
+ */
+const COURSE_WORD =
+  /^(officer|officers|landing|helicopter|safety|basic|emergency|response|team|technician|technicians|advanced|refresher|survival|awareness|induction|inspector|supervisor|operator|banksman|slinger|coxswain|rigger|rescue|confined|elementary|proficiency|security|firefighting|fire|fighting|module|course|approved|competence|competency|combined|introduction|resource|management|duties|height|manual|handling|turbine|wind|working|radio|crowd|crisis|designated|further|initial|standard)$/i;
+
+const TITLE_STOP_WORD =
+  /^(date|expiry|expires|expired|issue|issued|valid|validity|certificate|cert|number|no|holder|name|this|the|of|and|for|to|from|on|in)$/i;
+
+function tokenIsAcronym(token: string) {
+  return /^[A-Z]{2,8}$/.test(token);
+}
+
 function looksLikePersonName(name: string) {
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > 80) return false;
@@ -733,6 +747,8 @@ function looksLikePersonName(name: string) {
   if (tokens.length === 0 || tokens.length > 5) return false;
   if (tokens.some((token) => /^(with|and|of|for|the|to|in|on|from)$/i.test(token))) return false;
   if (!tokens.every((token) => /^[A-Za-z][A-Za-z']*$/.test(token))) return false;
+  // "HLO Helicopter Landing Officer" and "Basic Safety" are course titles.
+  if (tokens.some((token) => tokenIsAcronym(token) || COURSE_WORD.test(token))) return false;
   if (tokens.length === 1) {
     const token = tokens[0] ?? "";
     return token.length >= 5 && /^[A-Z]/.test(token);
@@ -859,7 +875,12 @@ const PRINTED_TITLE_RULES: Array<{ pattern: RegExp; label: (raw: string) => stri
   },
   {
     pattern: /\bGWO\b(?:\s+basic\s+safety(?:\s+training)?)?/gi,
-    label: (raw) => (/\bbasic\b/i.test(raw) ? "GWO Basic Safety Training" : "GWO"),
+    label: (raw) => {
+      const text = raw.replace(/\s+/g, " ").trim();
+      if (/\bbasic\s+safety\s+training\b/i.test(text)) return "GWO Basic Safety Training";
+      if (/\bbasic\s+safety\b/i.test(text)) return "GWO Basic Safety";
+      return text.length > 3 ? text : "GWO";
+    },
   },
   {
     pattern: /\bSTCW\b(?:\s+basic\s+safety)?/gi,
@@ -890,6 +911,81 @@ export function printedCertificateTitle(text: string | null | undefined) {
     }
   }
   return best?.label ?? null;
+}
+
+function takePrintedTitlePhrase(words: string[], start: number) {
+  const phrase: string[] = [];
+  for (let index = start; index < words.length && phrase.length < 7; index += 1) {
+    const word = words[index]?.replace(/^[("']+|[)"',.;:]+$/g, "") ?? "";
+    if (!word || TITLE_STOP_WORD.test(word)) break;
+    if (!/^(?:[A-Z]{2,8}|[A-Z][a-z]+)$/.test(word)) break;
+    phrase.push(word);
+  }
+  return phrase.length >= 2 ? phrase.join(" ") : null;
+}
+
+/**
+ * A course line such as "HLO Helicopter Landing Officer" when it is not one of the
+ * known ticket patterns. Skips the issuer and the holder's name.
+ */
+function coursePhraseFromCertificateText(
+  text: string | null | undefined,
+  options?: { diverFullName?: string | null; issuingBody?: string | null },
+) {
+  const source = text?.replace(/\s+/g, " ").trim() ?? "";
+  if (!source) return null;
+  const words = source.split(/\s+/).filter(Boolean);
+  const issuer = (options?.issuingBody ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  const candidates: Array<{ phrase: string; score: number }> = [];
+  const consider = (phrase: string | null, bonus: number) => {
+    if (!phrase) return;
+    const cleaned = phrase.replace(/\s+/g, " ").trim();
+    if (cleaned.length < 3) return;
+    if (issuer && (cleaned.toLowerCase() === issuer || issuer.includes(cleaned.toLowerCase()))) return;
+    if (isPersonCertificateTitle(cleaned, options?.diverFullName)) return;
+    const tokens = foldPersonText(cleaned).split(/\s+/).filter(Boolean);
+    const acronym = tokens.some((token) => tokenIsAcronym(token));
+    const course = tokens.some((token) => COURSE_WORD.test(token)) || hasCertificateSignal(cleaned);
+    if (!acronym && !course) return;
+    const score = bonus + cleaned.length + (acronym ? 12 : 0) + (course ? 4 : 0);
+    candidates.push({ phrase: cleaned, score });
+  };
+  for (let index = 0; index < words.length; index += 1) {
+    const previous = words[index - 1]?.replace(/[)"',.;:]+$/g, "") ?? "";
+    const word = words[index]?.replace(/^[("']+|[)"',.;:]+$/g, "") ?? "";
+    if (/^(completed|completion)$/i.test(previous)) {
+      consider(takePrintedTitlePhrase(words, index), 30);
+    }
+    if (tokenIsAcronym(word)) consider(takePrintedTitlePhrase(words, index), 10);
+  }
+  candidates.sort((left, right) => right.score - left.score);
+  return candidates[0]?.phrase ?? null;
+}
+
+/** Use "GWO Basic Safety Training" when the page prints it and the read only kept "GWO". */
+function moreSpecificCertificateTitle(
+  raw: string,
+  sources: Array<string | null | undefined>,
+  diverFullName?: string | null,
+  issuingBody?: string | null,
+) {
+  const rawNorm = raw.trim().toLowerCase();
+  if (!rawNorm) return null;
+  let best: string | null = null;
+  for (const source of sources) {
+    const pageText = source?.trim() ?? "";
+    if (!pageText) continue;
+    const known = printedCertificateTitle(pageText);
+    const phrase = coursePhraseFromCertificateText(pageText, { diverFullName, issuingBody });
+    for (const candidate of [known, phrase]) {
+      if (!candidate) continue;
+      const norm = candidate.trim().toLowerCase();
+      if (norm.length <= rawNorm.length || !norm.startsWith(rawNorm)) continue;
+      if (isPersonCertificateTitle(candidate, diverFullName)) continue;
+      if (!best || candidate.length > best.length) best = candidate.trim();
+    }
+  }
+  return best;
 }
 
 function filenameStem(fallbackName?: string | null) {
@@ -965,6 +1061,15 @@ export function resolveCertificateTitle(input: {
         reviewNote: null,
       };
     }
+    const expanded = moreSpecificCertificateTitle(
+      raw,
+      [input.excerpt, input.issuingBody],
+      input.diverFullName,
+      input.issuingBody,
+    );
+    if (expanded) {
+      return { title: expanded, rejectedPersonName: false, needsReview: false, reviewNote: null };
+    }
     return { title: raw, rejectedPersonName: false, needsReview: false, reviewNote: null };
   }
 
@@ -977,9 +1082,13 @@ export function resolveCertificateTitle(input: {
     };
   }
 
-  const recovered = printedCertificateTitle(
-    [input.excerpt, input.issuingBody, input.fallbackName].filter(Boolean).join("\n"),
-  );
+  const pageText = [input.excerpt, input.name, input.fallbackName].filter(Boolean).join("\n");
+  const recovered =
+    printedCertificateTitle([input.excerpt, input.issuingBody, input.fallbackName].filter(Boolean).join("\n")) ??
+    coursePhraseFromCertificateText(pageText, {
+      diverFullName: input.diverFullName,
+      issuingBody: input.issuingBody,
+    });
   if (recovered) {
     return { title: recovered, rejectedPersonName: rejected, needsReview: false, reviewNote: null };
   }

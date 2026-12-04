@@ -109,6 +109,77 @@ describe("resolveCertificateTitle", () => {
     assert.equal(resolved.title, "BOSIET with CA-EBS");
     assert.equal(resolved.rejectedPersonName, true);
   });
+
+  it("keeps a multi-word course title instead of the issuer", () => {
+    for (const title of [
+      "HLO Helicopter Landing Officer",
+      "Helicopter Landing Officer",
+      "Offshore Emergency Response Team",
+      "Diver Medical Technician",
+    ]) {
+      assert.equal(isPersonCertificateTitle(title, "Hermes Demo"), false);
+      const resolved = resolveCertificateTitle({
+        name: title,
+        issuingBody: "Example Offshore Academy",
+        excerpt: `has successfully completed ${title}`,
+        diverFullName: "Hermes Demo",
+        fallbackName: "single-hlo.png",
+      });
+      assert.equal(resolved.title, title);
+      assert.equal(resolved.rejectedPersonName, false);
+    }
+  });
+
+  it("recovers the HLO course line when the read title is the holder", () => {
+    const resolved = resolveCertificateTitle({
+      name: "Hermes Demo",
+      issuingBody: "Example Offshore Academy",
+      excerpt:
+        "Example Offshore Academy Hermes Demo has successfully completed HLO Helicopter Landing Officer Date of issue 2026-01-15 Expiry 2029-01-15",
+      diverFullName: "Hermes Demo",
+      fallbackName: "single-hlo.png",
+    });
+    assert.equal(resolved.title, "HLO Helicopter Landing Officer");
+    assert.doesNotMatch(resolved.title, /Academy|Hermes/);
+  });
+
+  it("keeps GWO Basic Safety Training instead of shortening it to GWO", () => {
+    const page =
+      "Example Wind Academy Hermes Demo has successfully completed GWO Basic Safety Training Date of issue 2026-01-15";
+    const fromFullName = resolveCertificateTitle({
+      name: "GWO Basic Safety Training",
+      issuingBody: "Example Wind Academy",
+      excerpt: page,
+      diverFullName: "Hermes Demo",
+    });
+    assert.equal(fromFullName.title, "GWO Basic Safety Training");
+    assert.equal(fromFullName.rejectedPersonName, false);
+
+    const fromAcronym = resolveCertificateTitle({
+      name: "GWO",
+      issuingBody: "Example Wind Academy",
+      excerpt: page,
+      diverFullName: "Hermes Demo",
+    });
+    assert.equal(fromAcronym.title, "GWO Basic Safety Training");
+
+    const fromHolder = resolveCertificateTitle({
+      name: "Hermes Demo",
+      issuingBody: "Example Wind Academy",
+      excerpt: page,
+      diverFullName: "Hermes Demo",
+    });
+    assert.equal(fromHolder.title, "GWO Basic Safety Training");
+  });
+
+  it("still rejects holder names, including accented names and a one-letter slip", () => {
+    assert.equal(isPersonCertificateTitle("Hermes Demo", "Hermes Demo"), true);
+    assert.equal(isPersonCertificateTitle("Håkan Gustafsson", HAKAN), true);
+    assert.equal(isPersonCertificateTitle("Håkan Gustavsson", HAKAN), true);
+    assert.equal(isPersonCertificateTitle("Gustavsson", HAKAN), true);
+    assert.equal(isPersonCertificateTitle("Antonio Garcia", "Antonio Garcia"), true);
+    assert.equal(isPersonCertificateTitle("BOSIET with CA-EBS", HAKAN), false);
+  });
 });
 
 describe("certificationNameForStorage", () => {
