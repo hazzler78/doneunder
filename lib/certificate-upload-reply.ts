@@ -125,6 +125,11 @@ export function buildCertificateUploadAssistantReply(files: CertificateUploadSum
     .filter((note): note is string => typeof note === "string" && /before issue/i.test(note))
     .map((note) => note.slice(0, 240))
     .slice(0, 5);
+  const titleNotes = files
+    .flatMap((file) => (Array.isArray(file.readWarnings) ? file.readWarnings : []))
+    .filter((note): note is string => typeof note === "string" && /person's name/i.test(note))
+    .map((note) => note.slice(0, 280))
+    .slice(0, 5);
 
   const parts = [
     added.length ? `New file(s): ${added.join(", ")}.` : "",
@@ -135,6 +140,7 @@ export function buildCertificateUploadAssistantReply(files: CertificateUploadSum
     ...unreadNotes,
     ...pageNotes,
     ...dateNotes,
+    ...titleNotes,
   ].filter(Boolean);
 
   const intro =

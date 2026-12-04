@@ -221,7 +221,9 @@ export const conversationalCvUpdateSchema = z
       .array(certificationBodySchema)
       .max(20)
       .optional()
-      .describe("New tickets/certs to add. Keep official titles. Put expiry_date as YYYY-MM-DD or DD/MM/YYYY."),
+      .describe(
+        "New tickets/certs to add. name is the certificate type (BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical), never the holder's personal name. Put expiry_date as YYYY-MM-DD or DD/MM/YYYY.",
+      ),
     update_certifications: z
       .array(
         z.object({

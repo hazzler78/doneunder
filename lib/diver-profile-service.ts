@@ -22,7 +22,7 @@ import {
   formatProfileZodError,
   polishedCvJsonSchema,
 } from "@/lib/diver-profile";
-import { sanitizeParsedCertificationName } from "@/lib/cert-text";
+import { certificationNameForStorage, sanitizeParsedCertificationName } from "@/lib/cert-text";
 import {
   mergeDefinedCertificationPatch,
   resolveCertificationMatchIndexes,
@@ -1012,14 +1012,38 @@ export async function applyConversationalCvUpdate(
     }));
     changed.push("experiences");
   }
+  const certificationEdits =
+    (update.replace_certifications?.length ?? 0) +
+    (update.add_certifications?.length ?? 0) +
+    (update.update_certifications?.filter((item) => item.patch.name?.trim()).length ?? 0);
+  const certDiverName = certificationEdits > 0 ? await diverDisplayName(supabase, diverId, current) : null;
+
   if (update.replace_certifications?.length) {
-    certifications = update.replace_certifications.map((item) => ({
-      ...item,
-      source: "ai" as const,
-      source_ref: sourceRef,
-      expiry_confirmed: item.expiry_confirmed ?? !sourceRef.includes("cert-read"),
-    }));
-    changed.push("certifications");
+    const replaced = [];
+    for (const item of update.replace_certifications) {
+      const guarded = certificationNameForStorage({
+        name: item.name,
+        issuingBody: item.issuing_body,
+        diverFullName: certDiverName,
+      });
+      if ("error" in guarded) {
+        errors.push(guarded.error);
+        continue;
+      }
+      replaced.push({
+        ...item,
+        name: guarded.name,
+        source: "ai" as const,
+        source_ref: sourceRef,
+        expiry_confirmed: item.expiry_confirmed ?? !sourceRef.includes("cert-read"),
+      });
+    }
+    if (replaced.length === 0) {
+      errors.push("No certification titles could be saved. Use the certificate type, not the holder's name.");
+    } else {
+      certifications = replaced;
+      changed.push("certifications");
+    }
   }
   if (update.replace_references?.length) {
     references = update.replace_references.map((item) => ({
@@ -1092,7 +1116,24 @@ export async function applyConversationalCvUpdate(
       continue;
     }
     const index = resolved.indexes[0];
-    let nextCert = mergeDefinedCertificationPatch(certifications[index], item.patch);
+    let patch = item.patch;
+    if (patch.name?.trim()) {
+      const guarded = certificationNameForStorage({
+        name: patch.name,
+        issuingBody: patch.issuing_body ?? certifications[index]?.issuing_body,
+        diverFullName: certDiverName,
+      });
+      if ("error" in guarded) {
+        errors.push(guarded.error);
+        const rest = { ...patch };
+        delete rest.name;
+        patch = rest;
+      } else {
+        patch = { ...patch, name: guarded.name };
+      }
+    }
+    if (!Object.values(patch).some((value) => value !== undefined)) continue;
+    let nextCert = mergeDefinedCertificationPatch(certifications[index], patch);
     nextCert = {
       ...nextCert,
       source: "ai" as const,
@@ -1129,14 +1170,29 @@ export async function applyConversationalCvUpdate(
     if (!changed.includes("experiences")) changed.push("experiences");
   }
   if (update.add_certifications?.length) {
-    const incoming = update.add_certifications.map((item) => ({
-      ...item,
-      source: "ai" as const,
-      source_ref: item.source_ref ?? sourceRef,
-      expiry_confirmed: item.expiry_confirmed ?? !sourceRef.includes("cert-read"),
-    }));
-    certifications = [...certifications, ...incoming];
-    if (!changed.includes("certifications")) changed.push("certifications");
+    const incoming = [];
+    for (const item of update.add_certifications) {
+      const guarded = certificationNameForStorage({
+        name: item.name,
+        issuingBody: item.issuing_body,
+        diverFullName: certDiverName,
+      });
+      if ("error" in guarded) {
+        errors.push(guarded.error);
+        continue;
+      }
+      incoming.push({
+        ...item,
+        name: guarded.name,
+        source: "ai" as const,
+        source_ref: item.source_ref ?? sourceRef,
+        expiry_confirmed: item.expiry_confirmed ?? !sourceRef.includes("cert-read"),
+      });
+    }
+    if (incoming.length > 0) {
+      certifications = [...certifications, ...incoming];
+      if (!changed.includes("certifications")) changed.push("certifications");
+    }
   }
   if (update.add_references?.length) {
     const incoming = update.add_references.map((item) => ({
