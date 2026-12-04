@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   applyCertificateReads,
+  isPersonCertificateTitle,
   pdfCopyFromImage,
   readCertificatePack,
   type ApplyCertificateReadOptions,
@@ -95,8 +96,13 @@ export async function processCertificateFromBytes(
     options?.read,
   );
   const readWarnings: string[] = [];
+  const savedNames: string[] = [];
   if (reads.length > 0) {
     const applied = await applyCertificateReads(supabase, diverId, reads, input.name, result.path, options?.apply);
+    reads.forEach((_, index) => {
+      const item = applied.results[index];
+      savedNames.push(item && "savedName" in item && item.savedName ? item.savedName : "");
+    });
     readWarnings.push(...applied.warnings, ...applied.errors);
   }
   const pdfCopy = await pdfCopyFromImage(input.bytes, input.name, input.contentType);
@@ -119,9 +125,9 @@ export async function processCertificateFromBytes(
     path: result.path,
     issue_date: primary?.issue_date ?? null,
     expiry_date: primary?.expiry_date ?? null,
-    ticket: primary?.name ?? null,
-    tickets: reads.map((read) => ({
-      name: read.name,
+    ticket: savedNames[0] || (primary?.name && !isPersonCertificateTitle(primary.name, null) ? primary.name : null),
+    tickets: reads.map((read, index) => ({
+      name: savedNames[index] || (read.name && !isPersonCertificateTitle(read.name, null) ? read.name : null),
       issue_date: read.issue_date,
       expiry_date: read.expiry_date,
       source: read.source,

@@ -91,8 +91,20 @@ export async function prepareCertificateImageForVision(
 }
 
 const visionSchema = z.object({
-  name: z.string().nullable(),
-  issuing_body: z.string().nullable(),
+  name: z
+    .string()
+    .nullable()
+    .describe(
+      "Certificate type or course title only, e.g. BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical, IMCA Surface Supplied. Never the holder's personal name. null if the title is not visible.",
+    ),
+  holder_name: z
+    .string()
+    .nullable()
+    .describe("The certificate holder's personal name if it is printed. This is not the certificate title."),
+  issuing_body: z
+    .string()
+    .nullable()
+    .describe("Organisation that issued the certificate, e.g. OPITO, TWI, IMCA. Not the holder's name."),
   cert_number: z.string().nullable(),
   issue_date: z.string().nullable().describe("YYYY-MM-DD if clearly visible, else null"),
   expiry_date: z.string().nullable().describe("YYYY-MM-DD if clearly visible, else null"),
@@ -101,12 +113,31 @@ const visionSchema = z.object({
 });
 
 const certFieldsSchema = z.object({
-  name: z.string().min(2).describe("Certificate title, e.g. IMCA Diver, FOET with CA-EBS, HSE Diver Medical"),
-  issuing_body: z.string().nullable(),
+  name: z
+    .string()
+    .min(2)
+    .nullable()
+    .describe(
+      "Certificate type or course title only, e.g. BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical, HSE Diver Medical. Never the holder's personal name, even when that name is the largest text on the page. null if the title is not visible.",
+    ),
+  holder_name: z
+    .string()
+    .nullable()
+    .describe("The certificate holder's personal name if it is printed. Do not copy this into name."),
+  issuing_body: z
+    .string()
+    .nullable()
+    .describe("Organisation that issued the certificate, e.g. OPITO, TWI, IMCA, HSE. Not the holder's name and not the course title."),
   cert_number: z.string().nullable(),
   issue_date: z.string().nullable().describe("YYYY-MM-DD if clearly visible, else null"),
   expiry_date: z.string().nullable().describe("YYYY-MM-DD if clearly visible, else null"),
   page: z.number().int().nullable().describe("Page number the ticket is printed on, from the page labels. null if unsure."),
+  visible_text: z
+    .string()
+    .nullable()
+    .describe(
+      "The certificate title line and any course wording printed on that ticket. Leave out the holder's personal name.",
+    ),
 });
 
 const multiCertSchema = z.object({
@@ -188,6 +219,9 @@ const MULTI_CERT_INSTRUCTIONS =
   "Do not invent missing fields. Many diving tickets (HSE, IMCA, Norwegian, Danish) have no expiry: leave expiry_date null for those unless Valid until / expiry is clearly printed on that ticket. " +
   "Each certificate on its own page must be a separate array entry even when titles look similar (for example Norwegian vs Danish competence). " +
   "Dates are usually day/month/year (European). Return issue_date and expiry_date as YYYY-MM-DD. " +
+  "The name field is the certificate type or course title (BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical, IMCA Surface Supplied). " +
+  "Never put the certificate holder's personal name in name. The holder's name is often printed largest on the page — put that name in holder_name only. " +
+  "If you cannot see a certificate title, set name to null. Do not guess a title from the holder's name. " +
   "Keep official certificate titles; translate other wording into English when helpful.";
 
 /** Text of one labelled page inside a batch, for a page-scoped excerpt. */
@@ -259,7 +293,7 @@ async function extractCertificatesFromImages(images: Buffer[], pages: number[]):
     return normalizeRead({
       ...item,
       page,
-      excerpt: item.name || "",
+      excerpt: [item.visible_text, item.name].filter(Boolean).join(" "),
       source: "vision",
       unreadable: false,
     });
@@ -430,6 +464,9 @@ async function runCertificateVisionObject(
               "This is a photo of a commercial diving certificate or medical. " +
               "The document may be in any language. Read it carefully and translate field values into English where needed, " +
               "but keep official certificate titles and proper names as printed when that is clearer. " +
+              "name is the certificate type or course title (for example BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical). " +
+              "The holder's personal name is often the largest text. Put that name in holder_name, never in name. " +
+              "If the certificate title is not visible, set name to null. " +
               "Extract only what is clearly printed. Do not guess. " +
               "Dates are usually day/month/year (European). Return issue_date and expiry_date as YYYY-MM-DD. " +
               "If a field is blurry or missing, use null and set unreadable true if you cannot read the document.",
@@ -611,24 +648,366 @@ export async function pdfCopyFromImage(bytes: Buffer, filename: string, contentT
   }
 }
 
+const CERTIFICATE_SIGNAL =
+  /\b(diver|divers|medic|medical|certificate|certification|ticket|diving|first\s*aid|oxygen|supervisor|bosiet|foet|imca|hse|opito|aed|provider|cswip|offshore|huet|ca[\s-]*ebs|\bebs\b|gwo|stcw|ndt|welder|welding|alst|idsa|adas|escape|chute|competence|competency|inspector|hyperbar|scuba|saturation|\bbell\b|surface|supplied|oguk|oeuk|mist|\bh2s\b|fitness|pcn|underwater|commercial|norwegian|danish|swedish|dutch|approval|licence|license|chamber|top[\s-]*up)\b/i;
+
+const ORGANISATION_WORD =
+  /\b(ltd|limited|inc|llc|plc|register|authority|institute|academy|training|group|services|international|association|board|council|university|college|school|clinic|hospital|centre|center|veritas|lloyd|dnv|bureau)\b/i;
+
+const GENERIC_FILE_STEM =
+  /^(?:img|image|scan|photo|picture|cert|certs|certificate|certificates|document|file|upload|dsc|pxl|screenshot|cam|camera)(?:[\s-]?\d+)?$/i;
+
+const REVIEW_TITLE = "Certificate (needs title review)";
+
+/** Strip accents so "Håkan Gustafsson" matches the same shape as "Hakan Gustafsson". */
+function foldPersonText(value: string) {
+  return value
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[’‘]/g, "'")
+    .replace(/[^A-Za-z'\s-]+/g, " ")
+    .replace(/-+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function nameTokens(value: string) {
+  return foldPersonText(value)
+    .toLowerCase()
+    .split(/[^a-z']+/)
+    .map((token) => token.replace(/^'+|'+$/g, ""))
+    .filter((token) => token.length >= 2 && !/^(mr|mrs|ms|miss|dr|sir|van|de|da|di)$/.test(token));
+}
+
+function editDistance(left: string, right: string) {
+  if (left === right) return 0;
+  const prev = new Array<number>(right.length + 1);
+  const curr = new Array<number>(right.length + 1);
+  for (let j = 0; j <= right.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= left.length; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= right.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[right.length] ?? 0;
+}
+
+/** One-character OCR slips such as Gustafsson / Gustavsson, only on longer tokens. */
+function tokensClose(left: string, right: string) {
+  if (left === right) return true;
+  if (left.length < 8 || right.length < 8) return false;
+  if (Math.abs(left.length - right.length) > 1) return false;
+  return editDistance(left, right) <= 1;
+}
+
+function hasCertificateSignal(value: string) {
+  return CERTIFICATE_SIGNAL.test(value);
+}
+
+export function isReviewPlaceholder(title: string) {
+  return title.trim().toLowerCase().startsWith(REVIEW_TITLE.toLowerCase());
+}
+
+function looksLikePersonName(name: string) {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 80) return false;
+  if (hasCertificateSignal(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
+  if (/\d/.test(trimmed)) return false;
+  const tokens = foldPersonText(trimmed).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 5) return false;
+  if (tokens.some((token) => /^(with|and|of|for|the|to|in|on|from)$/i.test(token))) return false;
+  if (!tokens.every((token) => /^[A-Za-z][A-Za-z']*$/.test(token))) return false;
+  if (tokens.length === 1) {
+    const token = tokens[0] ?? "";
+    return token.length >= 5 && /^[A-Z]/.test(token);
+  }
+  const capitalized = tokens.every((token) => /^[A-Z]/.test(token));
+  const lowercase = tokens.every((token) => /^[a-z]/.test(token));
+  return capitalized || lowercase;
+}
+
 export function certificationNameMatchesDiver(name: string, diverFullName?: string | null) {
   if (!diverFullName?.trim() || !name.trim()) return false;
-  const normalize = (value: string) =>
-    value
-      .toLowerCase()
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^a-z]+/g, " ")
-      .trim();
-  const left = normalize(name);
-  const right = normalize(diverFullName);
-  if (!left || !right) return false;
-  if (left === right) return true;
-  const leftTokens = left.split(/\s+/).filter(Boolean);
-  const rightTokens = new Set(right.split(/\s+/).filter(Boolean));
-  if (leftTokens.length < 2 || rightTokens.size < 2) return false;
-  const hits = leftTokens.filter((token) => rightTokens.has(token)).length;
-  return hits >= 2 || (hits === leftTokens.length && leftTokens.length >= 2);
+  if (hasCertificateSignal(name) || ORGANISATION_WORD.test(name)) return false;
+  const leftTokens = nameTokens(name);
+  const rightTokens = nameTokens(diverFullName);
+  if (leftTokens.length === 0 || rightTokens.length < 2) return false;
+  if (leftTokens.length === 1) {
+    const token = leftTokens[0] ?? "";
+    const surname = rightTokens[rightTokens.length - 1] ?? "";
+    if (token.length < 4 || surname.length < 4) return false;
+    return token === surname || tokensClose(token, surname);
+  }
+  const hits = leftTokens.filter((token) => rightTokens.some((right) => tokensClose(token, right))).length;
+  return hits >= 2;
+}
+
+/** True when a stored or read title is a person's name rather than a certificate. */
+export function isPersonCertificateTitle(name: string, diverFullName?: string | null) {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (hasCertificateSignal(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
+  return looksLikePersonName(trimmed) || certificationNameMatchesDiver(trimmed, diverFullName);
+}
+
+function stripHolderFromTitle(title: string, diverFullName?: string | null) {
+  const words = title.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "";
+  const diver = nameTokens(diverFullName ?? "");
+  const surname = diver[diver.length - 1];
+  const drop = new Set<number>();
+  const folded = words.map((word) => nameTokens(word)[0] ?? "");
+  for (let index = 0; index < words.length; index += 1) {
+    const token = folded[index] ?? "";
+    if (!token) continue;
+    if (surname && token.length >= 4 && (token === surname || tokensClose(token, surname))) drop.add(index);
+    if (diver.includes(token) && token.length >= 4) drop.add(index);
+  }
+  for (let index = 0; index < words.length; index += 1) {
+    for (let length = 2; length <= 4 && index + length <= words.length; length += 1) {
+      const slice = words.slice(index, index + length).join(" ");
+      if (looksLikePersonName(slice) || certificationNameMatchesDiver(slice, diverFullName)) {
+        for (let cursor = index; cursor < index + length; cursor += 1) drop.add(cursor);
+      }
+    }
+  }
+  return words
+    .filter((_, index) => !drop.has(index))
+    .join(" ")
+    .replace(/^[\s,;:–—-]+|[\s,;:–—-]+$/g, "")
+    .trim();
+}
+
+function formatSurvivalTitle(raw: string) {
+  const upper = raw.toUpperCase();
+  const base = /\bFOET\b/.test(upper) ? "FOET" : "BOSIET";
+  const extras: string[] = [];
+  if (/\bHUET\b/.test(upper)) extras.push("HUET");
+  if (/CA[\s-]*EBS/.test(upper)) extras.push("CA-EBS");
+  else if (/\bEBS\b/.test(upper)) extras.push("EBS");
+  const title = extras.length ? `${base} with ${extras.join(" and ")}` : base;
+  return /\bOPITO\b/.test(upper) ? `OPITO ${title}` : title;
+}
+
+function formatCswipTitle(raw: string) {
+  const level = raw.match(/3\s*\.\s*([124])\s*U/i);
+  return level ? `CSWIP 3.${level[1]}U` : "CSWIP";
+}
+
+function formatMedicalTitle(raw: string) {
+  const upper = raw.toUpperCase();
+  if (/\bOFFSHORE\b/.test(upper)) return "Offshore Medical";
+  if (/\bOEUK\b/.test(upper)) return "OEUK Medical";
+  if (/\bOGUK\b/.test(upper)) return "OGUK Medical";
+  if (/\bHSE\b/.test(upper)) return "HSE Diver Medical";
+  if (/\bDIVER\b/.test(upper) || /\bDIVING\b/.test(upper)) return "Diver Medical";
+  return "Medical";
+}
+
+const PRINTED_TITLE_RULES: Array<{ pattern: RegExp; label: (raw: string) => string }> = [
+  {
+    pattern: /\b(?:OPITO\s+)?(?:BOSIET|FOET)\b(?:\s*(?:\+|\/|,|&|with|and)?\s*(?:HUET|CA[\s-]*EBS|EBS)){0,3}/gi,
+    label: formatSurvivalTitle,
+  },
+  {
+    pattern: /\bCSWIP(?:\s*3\s*\.\s*[124]\s*U)?\b/gi,
+    label: formatCswipTitle,
+  },
+  {
+    pattern:
+      /\b(?:offshore\s+(?:diver\s+|diving\s+)?|oeuk\s+|oguk\s+|hse\s+(?:diver\s+|diving\s+)?|diver\s+|diving\s+)medical\b(?!\s+technician)/gi,
+    label: formatMedicalTitle,
+  },
+  {
+    pattern: /\b(?:dmt|diver\s*medic(?:\s*technician)?|dive(?:r)?\s*medical\s*technician|idm\/\d+)\b/gi,
+    label: () => "Diver Medic Technician (DMT)",
+  },
+  {
+    pattern: /\b(?:imca\s+)?surface\s*supplied(?:\s*(?:diver)?)?(?:\s*\(?\s*top\s*[- ]?up\s*\)?)?/gi,
+    label: (raw) =>
+      /\btop\s*[- ]?up\b/i.test(raw) || /\bimca\b/i.test(raw)
+        ? "IMCA Surface Supplied (Top Up)"
+        : "Surface Supplied",
+  },
+  {
+    pattern: /\b(?:imca\s+|hse\s+)?closed\s*bell(?:\s+saturation)?(?:\s+diver)?/gi,
+    label: (raw) => (/\bhse\b/i.test(raw) ? "HSE Closed Bell" : "IMCA Closed Bell"),
+  },
+  {
+    pattern: /\bfirst\s+aid(?:\s+at\s+work)?\b/gi,
+    label: (raw) => (/\bat\s+work\b/i.test(raw) ? "First Aid at Work" : "First Aid"),
+  },
+  {
+    pattern: /\bHUET\b/gi,
+    label: () => "HUET",
+  },
+  {
+    pattern: /\bGWO\b(?:\s+basic\s+safety(?:\s+training)?)?/gi,
+    label: (raw) => (/\bbasic\b/i.test(raw) ? "GWO Basic Safety Training" : "GWO"),
+  },
+  {
+    pattern: /\bSTCW\b(?:\s+basic\s+safety)?/gi,
+    label: (raw) => (/\bbasic\b/i.test(raw) ? "STCW Basic Safety" : "STCW"),
+  },
+  {
+    pattern: /\bH2S\b(?:\s+awareness)?/gi,
+    label: (raw) => (/\bawareness\b/i.test(raw) ? "H2S Awareness" : "H2S"),
+  },
+];
+
+/** Lift a certificate type printed in page text, an issuer line, or a filename. */
+export function printedCertificateTitle(text: string | null | undefined) {
+  const source = text?.trim() ?? "";
+  if (!source) return null;
+  let best: { index: number; length: number; label: string } | null = null;
+  for (const rule of PRINTED_TITLE_RULES) {
+    const flags = rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`;
+    const expression = new RegExp(rule.pattern.source, flags);
+    for (const match of source.matchAll(expression)) {
+      const label = rule.label(match[0]).replace(/\s+/g, " ").trim();
+      if (label.length < 3) continue;
+      const index = match.index ?? 0;
+      const length = match[0].length;
+      if (!best || index < best.index - 12 || (Math.abs(index - best.index) <= 12 && length > best.length)) {
+        best = { index, length, label };
+      }
+    }
+  }
+  return best?.label ?? null;
+}
+
+function filenameStem(fallbackName?: string | null) {
+  return (fallbackName ?? "")
+    .replace(/\.[a-z0-9]{1,8}$/i, "")
+    .replace(/[_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function filenameAsCertificateTitle(fallbackName?: string | null, diverFullName?: string | null) {
+  const stem = filenameStem(fallbackName);
+  if (!stem || GENERIC_FILE_STEM.test(stem)) return null;
+  const stripped = stripHolderFromTitle(stem, diverFullName);
+  const candidate = stripped || stem;
+  if (!candidate || GENERIC_FILE_STEM.test(candidate) || isPersonCertificateTitle(candidate, diverFullName)) {
+    return null;
+  }
+  return printedCertificateTitle(candidate) ?? candidate;
+}
+
+export type CertificateTitleResolution = {
+  /** Title safe to store. Empty when the read had no name and no fallback. */
+  title: string;
+  /** The read title was a person's name and was not kept. */
+  rejectedPersonName: boolean;
+  /** Fallback is weak (issuer only, plain filename, or a review label) and should be confirmed. */
+  needsReview: boolean;
+  reviewNote: string | null;
+};
+
+function personTitleNote(original: string, saved: string | null) {
+  const shown = original.trim() || "the holder's name";
+  if (saved) {
+    return `The read title "${shown}" is a person's name, so this ticket was saved as "${saved}". Please confirm the certificate name.`;
+  }
+  return `The read title "${shown}" is a person's name, so it was not used as the certificate title. Please tell me the certificate name (for example BOSIET with CA-EBS, CSWIP 3.1U, or Offshore Medical).`;
+}
+
+/**
+ * Choose a certificate title. A holder's name, including accented names such as
+ * "Håkan Gustafsson", is never returned.
+ */
+export function resolveCertificateTitle(input: {
+  name?: string | null;
+  issuingBody?: string | null;
+  excerpt?: string | null;
+  fallbackName?: string | null;
+  diverFullName?: string | null;
+  certNumber?: string | null;
+  page?: number | null;
+}): CertificateTitleResolution {
+  const raw = (input.name ?? "").trim();
+  const rejected = Boolean(raw) && isPersonCertificateTitle(raw, input.diverFullName);
+  const stripped = raw ? stripHolderFromTitle(raw, input.diverFullName) : "";
+  const strippedUseful =
+    Boolean(stripped) &&
+    !isPersonCertificateTitle(stripped, input.diverFullName) &&
+    hasCertificateSignal(stripped);
+
+  if (raw && !rejected) {
+    const cleaned = stripHolderFromTitle(raw, input.diverFullName);
+    if (
+      cleaned &&
+      cleaned !== raw &&
+      hasCertificateSignal(cleaned) &&
+      !isPersonCertificateTitle(cleaned, input.diverFullName)
+    ) {
+      return {
+        title: printedCertificateTitle(cleaned) ?? cleaned,
+        rejectedPersonName: true,
+        needsReview: false,
+        reviewNote: null,
+      };
+    }
+    return { title: raw, rejectedPersonName: false, needsReview: false, reviewNote: null };
+  }
+
+  if (strippedUseful) {
+    return {
+      title: printedCertificateTitle(stripped) ?? stripped,
+      rejectedPersonName: true,
+      needsReview: false,
+      reviewNote: null,
+    };
+  }
+
+  const recovered = printedCertificateTitle(
+    [input.excerpt, input.issuingBody, input.fallbackName].filter(Boolean).join("\n"),
+  );
+  if (recovered) {
+    return { title: recovered, rejectedPersonName: rejected, needsReview: false, reviewNote: null };
+  }
+
+  const fromFile = filenameAsCertificateTitle(input.fallbackName, input.diverFullName);
+  if (fromFile) {
+    const confident = Boolean(printedCertificateTitle(fromFile));
+    return {
+      title: fromFile,
+      rejectedPersonName: rejected,
+      needsReview: rejected && !confident,
+      reviewNote: rejected && !confident ? personTitleNote(raw, fromFile) : null,
+    };
+  }
+
+  const body = (input.issuingBody ?? "").trim();
+  if (body && !isPersonCertificateTitle(body, input.diverFullName) && !isReviewPlaceholder(body)) {
+    return {
+      title: body,
+      rejectedPersonName: rejected,
+      needsReview: rejected,
+      reviewNote: rejected ? personTitleNote(raw, body) : null,
+    };
+  }
+
+  if (!rejected) {
+    const stem = filenameStem(input.fallbackName);
+    if (stem && !isPersonCertificateTitle(stem, input.diverFullName)) {
+      return { title: stem, rejectedPersonName: false, needsReview: false, reviewNote: null };
+    }
+    return { title: "", rejectedPersonName: false, needsReview: false, reviewNote: null };
+  }
+
+  const extra = [input.certNumber?.trim(), input.page ? `page ${input.page}` : ""].filter(Boolean).join(", ");
+  const title = extra ? `${REVIEW_TITLE} (${extra})` : REVIEW_TITLE;
+  return {
+    title,
+    rejectedPersonName: true,
+    needsReview: true,
+    reviewNote: personTitleNote(raw, title),
+  };
 }
 
 /** Fix AI/OCR cert rows that used the diver's name instead of the ticket title. */
@@ -639,37 +1018,31 @@ export function sanitizeParsedCertificationName(
 ) {
   const trimmed = (name ?? "").trim();
   if (!trimmed) return trimmed;
-  const bad = looksLikePersonName(trimmed) || certificationNameMatchesDiver(trimmed, diverFullName);
-  if (!bad) return trimmed;
-  const inferred = inferCertificateTitle({
-    name: trimmed,
-    issuingBody,
-  });
-  if (inferred) return inferred;
-  const body = issuingBody?.trim();
-  if (body && !looksLikePersonName(body)) {
-    const fromBody = inferCertificateTitle({ issuingBody: body });
-    return fromBody ?? body;
-  }
-  return trimmed;
+  const resolved = resolveCertificateTitle({ name: trimmed, issuingBody, diverFullName });
+  if (!resolved.rejectedPersonName) return resolved.title || trimmed;
+  if (resolved.title && !isReviewPlaceholder(resolved.title)) return resolved.title;
+  return "";
 }
 
-function looksLikePersonName(name: string) {
-  const trimmed = name.trim();
-  if (!trimmed) return false;
-  if (/^(mr|mrs|ms|miss|dr)\b/i.test(trimmed)) return true;
-  if (/^[A-Z]{2,}[,\s]+[A-Z]/.test(trimmed) && !/\b(IMCA|HSE|OPITO|DMT|BOSIET|FOET|IDSA)\b/i.test(trimmed)) {
-    return true;
-  }
-  if (
-    /^[A-Z][a-z]+(?:\s+[A-Z][a-z'’-]+){1,4}$/.test(trimmed) &&
-    !/\b(diver|medic|medical|certificate|ticket|diving|first aid|oxygen|supervisor|bosiet|foet|imca|hse|opito|a\.?e\.?d|providers)\b/i.test(
-      trimmed,
-    )
-  ) {
-    return true;
-  }
-  return false;
+/**
+ * Guard for chat edits. A person's name is replaced when a real certificate type is known,
+ * and refused when the only title would be the holder.
+ */
+export function certificationNameForStorage(input: {
+  name?: string | null;
+  issuingBody?: string | null;
+  excerpt?: string | null;
+  fallbackName?: string | null;
+  diverFullName?: string | null;
+}): { name: string } | { error: string } {
+  const trimmed = input.name?.trim() ?? "";
+  if (!trimmed) return { name: trimmed };
+  const resolved = resolveCertificateTitle(input);
+  if (!resolved.rejectedPersonName) return { name: resolved.title || trimmed };
+  if (resolved.title && !isReviewPlaceholder(resolved.title)) return { name: resolved.title };
+  return {
+    error: `Refused certificate title "${trimmed}" because it is a person's name. Use the certificate type (for example BOSIET with CA-EBS, CSWIP 3.1U, or Offshore Medical).`,
+  };
 }
 
 /** When OCR labels a ticket with the diver's name, recover the real title from body/filename/text. */
@@ -679,22 +1052,7 @@ export function inferCertificateTitle(input: {
   excerpt?: string | null;
   fallbackName?: string | null;
 }) {
-  const blob = [input.name, input.issuingBody, input.excerpt, input.fallbackName]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-  if (/\b(dmt|diver\s*medic|trauma\s*training|idm\/\d+)\b/.test(blob)) {
-    return "Diver Medic Technician (DMT)";
-  }
-  if (/\bfoet\b/.test(blob)) return "OPITO FOET";
-  if (/\bbosiet\b/.test(blob)) return "OPITO BOSIET";
-  if (/\b(oeuk|oguk)\b/.test(blob) && /\bmedical\b/.test(blob)) return "OEUK Medical";
-  if (/\b(hse|imca)\b/.test(blob) && /\bmedical\b/.test(blob)) return "HSE Diver Medical";
-  if (/\bsurface\s*supplied\b/.test(blob) || /\btop\s*[- ]?up\b/.test(blob)) {
-    return "IMCA Surface Supplied (Top Up)";
-  }
-  if (/\bclosed\s*bell\b/.test(blob)) return "IMCA Closed Bell";
-  return null;
+  return printedCertificateTitle([input.excerpt, input.issuingBody, input.fallbackName, input.name].filter(Boolean).join("\n"));
 }
 
 function normalizedTitle(value: string | null | undefined) {
@@ -761,24 +1119,24 @@ export async function repairMisnamedCertifications(
   diverId: string,
 ) {
   const profile = await getDiverProfile(supabase, diverId);
-  const updates: Array<{ match: { name: string }; patch: { name: string } }> = [];
+  const updates: Array<{ match: { id?: string; name?: string }; patch: { name: string } }> = [];
 
-  const { data: userRow } = await supabase
-    .from("users")
-    .select("full_name")
-    .eq("id", diverId)
-    .maybeSingle();
-  const diverFullName =
-    typeof userRow?.full_name === "string" ? userRow.full_name : profile.profile.polished_cv_json?.full_name;
+  const diverFullName = await diverFullNameForTitles(supabase, diverId);
 
   for (const cert of profile.certifications) {
-    if (!looksLikePersonName(cert.name) && !certificationNameMatchesDiver(cert.name, diverFullName)) continue;
-    const inferred = inferCertificateTitle({
+    if (!isPersonCertificateTitle(cert.name, diverFullName)) continue;
+    const resolved = resolveCertificateTitle({
       name: cert.name,
       issuingBody: cert.issuing_body,
+      diverFullName,
     });
-    if (!inferred || inferred === cert.name) continue;
-    updates.push({ match: { name: cert.name }, patch: { name: inferred } });
+    if (!resolved.title || resolved.needsReview || isReviewPlaceholder(resolved.title) || resolved.title === cert.name) {
+      continue;
+    }
+    updates.push({
+      match: cert.id ? { id: cert.id } : { name: cert.name },
+      patch: { name: resolved.title },
+    });
   }
 
   if (updates.length === 0) {
@@ -851,7 +1209,19 @@ export async function repairCertificationDatesFromProfileText(
 export type ApplyCertificateReadOptions = {
   /** Also match rows created from these source refs (for example the CV import of the same file). */
   extraSourceRefs?: string[];
+  /** Profile name used to reject holder-name titles. Null means unknown. Omit to load it. */
+  diverFullName?: string | null;
+  /** Appended to a review placeholder when one file contains several untitled tickets. */
+  titleDisambiguator?: string;
 };
+
+async function diverFullNameForTitles(supabase: SupabaseClient, diverId: string) {
+  const { data: userRow } = await supabase.from("users").select("full_name").eq("id", diverId).maybeSingle();
+  if (typeof userRow?.full_name === "string" && userRow.full_name.trim()) return userRow.full_name.trim();
+  const profile = await getDiverProfile(supabase, diverId);
+  const fromCv = profile.profile.polished_cv_json?.full_name;
+  return typeof fromCv === "string" && fromCv.trim() ? fromCv.trim() : null;
+}
 
 export async function applyCertificateRead(
   supabase: SupabaseClient,
@@ -865,12 +1235,36 @@ export async function applyCertificateRead(
     return { ok: false as const, error: "No certificate fields to save." };
   }
 
+  const diverFullName =
+    options && "diverFullName" in options
+      ? (options.diverFullName ?? null)
+      : await diverFullNameForTitles(supabase, diverId);
+  const resolution = resolveCertificateTitle({
+    name: read.name,
+    issuingBody: read.issuing_body,
+    excerpt: read.excerpt,
+    fallbackName,
+    diverFullName,
+    certNumber: read.cert_number,
+    page: read.page,
+  });
+  let candidateName = resolution.title;
+  if (
+    candidateName &&
+    isReviewPlaceholder(candidateName) &&
+    options?.titleDisambiguator &&
+    !candidateName.includes(options.titleDisambiguator)
+  ) {
+    candidateName = `${candidateName} (${options.titleDisambiguator})`;
+  }
+  const titleWarning = resolution.needsReview ? (resolution.reviewNote ?? undefined) : undefined;
+
   // Dates often arrive only inside issuing_body / OCR excerpt (page-scoped for packs).
   // A date the reader already rejected (expiry before issue) is not re-lifted from the text.
   const fromText = read.date_warning
     ? { issue_date: null, expiry_date: null }
     : extractCertificateDates([read.issuing_body, read.excerpt, read.name].filter(Boolean).join(" "));
-  const prelimName = (read.name || fallbackName.replace(/\.[a-z0-9]+$/i, "")).trim();
+  const prelimName = candidateName || filenameStem(fallbackName);
   const lifetimeAtRead = isLifetimeTicketType({
     name: prelimName,
     issuing_body: read.issuing_body,
@@ -893,20 +1287,13 @@ export async function applyCertificateRead(
   const dateWarning = read.date_warning ?? checkedDates.warning;
   const issuing_body = cleanIssuingBody(read.issuing_body) ?? read.issuing_body ?? undefined;
 
-  const rawName = prelimName;
-  const inferredName = inferCertificateTitle({
-    name: rawName,
-    issuingBody: issuing_body,
-    excerpt: read.excerpt,
-    fallbackName,
-  });
-  const candidateName =
-    looksLikePersonName(rawName) && inferredName ? inferredName : rawName || inferredName || "";
-  if (!candidateName) {
-    return { ok: false as const, error: "Skipped scan with no usable ticket name." };
-  }
-  if (looksLikePersonName(candidateName) && !expiry_date && !issue_date) {
-    return { ok: false as const, error: `Skipped person-name label "${candidateName}".` };
+  if (!candidateName || isPersonCertificateTitle(candidateName, diverFullName)) {
+    return {
+      ok: false as const,
+      error: titleWarning || resolution.reviewNote || "Skipped scan with no usable ticket name.",
+      read,
+      titleWarning,
+    };
   }
 
   const profile = await getDiverProfile(supabase, diverId);
@@ -916,7 +1303,7 @@ export async function applyCertificateRead(
     ? profile.certifications.filter((cert) => cert.source_ref && allowedRefs.has(cert.source_ref))
     : profile.certifications;
 
-  const names = [candidateName, rawName, inferredName].filter((name): name is string => Boolean(name));
+  const names = [candidateName];
   const matches = candidates.filter((cert) =>
     certificateReadMatchesStoredTicket(cert, {
       names,
@@ -958,6 +1345,13 @@ export async function applyCertificateRead(
     patchFields.no_expiry = true;
   }
   if (fileSourceRef) patchFields.source_ref = fileSourceRef;
+  if (
+    bestCert &&
+    isPersonCertificateTitle(bestCert.name, diverFullName) &&
+    candidateName !== bestCert.name
+  ) {
+    patchFields.name = candidateName;
+  }
 
   if (bestCert) {
     const updated = await applyConversationalCvUpdate(
@@ -967,7 +1361,15 @@ export async function applyCertificateRead(
       { sourceRef: "source: cert-read" },
     );
     if (updated.ok) {
-      return { ok: true as const, mode: "updated" as const, read, matched: bestCert.name, warning: dateWarning ?? undefined };
+      return {
+        ok: true as const,
+        mode: "updated" as const,
+        read,
+        matched: bestCert.name,
+        savedName: patchFields.name ?? bestCert.name,
+        warning: dateWarning ?? undefined,
+        titleWarning,
+      };
     }
     return {
       ok: false as const,
@@ -976,15 +1378,7 @@ export async function applyCertificateRead(
     };
   }
 
-  if (looksLikePersonName(candidateName)) {
-    return {
-      ok: false as const,
-      error: `Could not match scan "${candidateName}" to an existing ticket.`,
-      read,
-    };
-  }
-
-  if (!read.name && !expiry_date) {
+  if (!read.name && !expiry_date && !resolution.rejectedPersonName) {
     return { ok: false as const, error: "Nothing to add — missing ticket name and expiry." };
   }
 
@@ -1011,7 +1405,9 @@ export async function applyCertificateRead(
     ok: added.ok,
     mode: "added" as const,
     read,
+    savedName: added.ok ? candidateName : undefined,
     warning: dateWarning ?? undefined,
+    titleWarning,
     error: added.ok ? undefined : added.errors.join("; ") || "Could not add certification.",
   };
 }
@@ -1024,9 +1420,22 @@ export async function applyCertificateReads(
   sourceFilePath?: string,
   options?: ApplyCertificateReadOptions,
 ) {
+  const diverFullName =
+    options && "diverFullName" in options
+      ? (options.diverFullName ?? null)
+      : await diverFullNameForTitles(supabase, diverId);
   const results = [];
-  for (const read of reads) {
-    results.push(await applyCertificateRead(supabase, diverId, read, fallbackName, sourceFilePath, options));
+  for (let index = 0; index < reads.length; index += 1) {
+    const read = reads[index];
+    const titleDisambiguator =
+      reads.length > 1 ? (read.page ? `page ${read.page}` : `#${index + 1}`) : undefined;
+    results.push(
+      await applyCertificateRead(supabase, diverId, read, fallbackName, sourceFilePath, {
+        ...options,
+        diverFullName,
+        titleDisambiguator,
+      }),
+    );
   }
   return {
     ok: results.some((item) => item.ok),
@@ -1034,9 +1443,12 @@ export async function applyCertificateReads(
     errors: results
       .map((item) => ("error" in item ? item.error : null))
       .filter((item): item is string => Boolean(item)),
-    warnings: results
-      .map((item) => ("warning" in item ? item.warning : null))
-      .filter((item): item is string => Boolean(item)),
+    warnings: results.flatMap((item) => {
+      const notes: string[] = [];
+      if ("warning" in item && item.warning) notes.push(item.warning);
+      if ("titleWarning" in item && item.titleWarning) notes.push(item.titleWarning);
+      return notes;
+    }),
     results,
   };
 }

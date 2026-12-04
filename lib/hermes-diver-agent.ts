@@ -36,6 +36,7 @@ import {
   readCertificatePack,
   repairCertificationDatesFromProfileText,
   repairMisnamedCertifications,
+  resolveCertificateTitle,
 } from "@/lib/cert-text";
 import {
   buildCertificateAttachments,
@@ -479,7 +480,7 @@ Updating the CV from chat (this is the main way to edit):
 - If the message starts with "Please fix this part of my CV:" and quotes a passage, treat that quote as the target. Call update_cv to correct that section. Do not rewrite unrelated parts unless they ask.
 - Use add_* for new rows, update_* for existing rows (match certifications by id when possible; exact name or cert_number otherwise), remove_* to delete (match by id or exact certificate title — if several rows share a name, ask which one), and replace_* only when they paste a full CV or clearly want a whole section rewritten.
 - For a new job, always call update_cv with add_experiences. Put company, a short role_title (extract one from the job description if they did not label it), dates, and summary. Do not send them to re-upload a PDF when they already typed the job in chat.
-- Write every stored field in English. Translate if needed; keep official certificate titles and proper names.
+- Write every stored field in English. Translate if needed; keep official certificate titles and proper names. A certificate title is the ticket type (BOSIET with CA-EBS, CSWIP 3.1U, Offshore Medical), never the holder's personal name. If a read name is the diver's name, do not store it.
 - After a successful update_cv (ok=true), briefly confirm what you saved and invite them to preview /preview/cv.
 - If update_cv returns ok=false, tell them it was NOT saved and quote the error. Do not link /preview/cv as if the change is there.
 - validation.warnings (for example a missing expiry on a medical or BOSIET/FOET) do NOT block adding a job. Only a failed update_cv call blocks a save.
@@ -1152,9 +1153,18 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
             continue;
           }
           for (const read of reads) {
+            const titled = resolveCertificateTitle({
+              name: read.name,
+              issuingBody: read.issuing_body,
+              excerpt: read.excerpt,
+              fallbackName: file.name,
+              diverFullName: input.displayName,
+              certNumber: read.cert_number,
+              page: read.page,
+            });
             fromFiles.push({
               file: file.name,
-              name: read.name,
+              name: titled.title || null,
               issue_date: read.issue_date,
               expiry_date: read.expiry_date,
               source: read.source,
