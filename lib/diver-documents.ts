@@ -102,7 +102,10 @@ export function listCertificateDocumentFiles(files: DiverDocumentFile[]) {
   return files.filter((file) => isAttachableCertificate(file.name, file.path));
 }
 
-/** Prefer a PDF copy over the JPEG/PNG of the same ticket so the pack is not doubled. */
+/**
+ * Prefer a PDF already stored beside a JPEG/PNG of the same ticket so an old pair
+ * is not attached twice. New uploads keep the original file only.
+ */
 export function filesForCertificatePack(files: DiverDocumentFile[]) {
   const certs = listCertificateDocumentFiles(files);
   const byStem = new Map<string, DiverDocumentFile>();

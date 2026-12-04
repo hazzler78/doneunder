@@ -5,7 +5,8 @@ import { getAuthenticatedDiverContext } from "@/lib/diver-auth";
 import { buildDeferredFinalizeUploadItem } from "@/lib/browser-upload";
 import {
   applyCertificateReads,
-  pdfCopyFromImage,
+  discardUnreadCertificatePlaceholders,
+  ensureCertificateFilePlaceholder,
   readCertificatePack,
 } from "@/lib/cert-text";
 import {
@@ -91,6 +92,15 @@ async function readCertificatePackInBackground(
   if (reads.length > 0) {
     await applyCertificateReads(supabase, diverId, reads, input.fileName, input.storagePath);
   } else {
+    try {
+      await discardUnreadCertificatePlaceholders(supabase, diverId, input.storagePath);
+    } catch (discardError) {
+      console.error("unread certificate placeholder cleanup failed", {
+        diverId,
+        fileName: input.fileName,
+        discardError,
+      });
+    }
     await logAgentInteraction({
       actorId: diverId,
       feature: "cert_vision_zero_read",
@@ -106,20 +116,6 @@ async function readCertificatePackInBackground(
         notifyError,
       });
     }
-  }
-  const pdfCopy = await pdfCopyFromImage(input.bytes, input.fileName, input.contentType);
-  if (pdfCopy) {
-    const fileList = listCertificateDocumentFiles(await listDiverDocumentFiles(supabase, diverId));
-    await upsertDiverCertificateFile(
-      supabase,
-      diverId,
-      {
-        name: input.fileName.replace(/\.[a-z0-9]+$/i, ".pdf"),
-        bytes: pdfCopy,
-        contentType: "application/pdf",
-      },
-      fileList,
-    );
   }
 }
 
@@ -187,6 +183,18 @@ export async function POST(req: Request) {
 
       const cvMisroute = certificatePanelCvMisrouteLooksLike(fileName, hasStoredCv);
 
+      if (!cvMisroute) {
+        try {
+          await ensureCertificateFilePlaceholder(supabase, diverId, stored.path);
+        } catch (placeholderError) {
+          console.error("certificate placeholder failed", {
+            diverId,
+            fileName,
+            placeholderError,
+          });
+        }
+      }
+
       const elapsed = Date.now() - routeStartedAt;
       if (elapsed > STORE_RESERVE_MS) {
         console.warn("certificate finalize store phase slow", {
@@ -230,6 +238,15 @@ export async function POST(req: Request) {
             fileName,
             message,
           });
+          try {
+            await discardUnreadCertificatePlaceholders(supabase, diverId, stored.path);
+          } catch (discardError) {
+            console.error("unread certificate placeholder cleanup failed", {
+              diverId,
+              fileName,
+              discardError,
+            });
+          }
           await logDiverUploadFailure(supabase, diverId, {
             fileName,
             fileSize,

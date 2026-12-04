@@ -7,6 +7,14 @@ import { classifyCertificateFile, imageBytesToCertificatePdf } from "@/lib/certi
 import { logAgentInteraction } from "@/lib/audit";
 import { extractCertificateDates, parseFlexibleDate } from "@/lib/dates";
 import { certificationDocumentSourceRef } from "@/lib/certification-profile-utils";
+import {
+  CERTIFICATE_REVIEW_TITLE,
+  certificateMatchSourceRefs,
+  chooseStoredRowForCertificateRead,
+  fileReadIsSingleTicket,
+  isDatelessPlaceholder,
+  preferredCertificateTitle,
+} from "@/lib/certificate-row-plan";
 import { applyConversationalCvUpdate, getDiverProfile } from "@/lib/diver-profile-service";
 import { isAiConfigured } from "@/lib/feature-flags";
 import { extractPdfPageTexts } from "@/lib/pdf-text";
@@ -638,6 +646,11 @@ export async function readCertificateBytes(
   return all[0] ?? emptyRead();
 }
 
+/**
+ * In-memory PDF of a photo, used only when vision returns nothing and the reader
+ * retries through the PDF path. Do not store this next to the photo: the Files
+ * list shows both under the same name.
+ */
 export async function pdfCopyFromImage(bytes: Buffer, filename: string, contentType?: string) {
   const kind = classifyCertificateFile(filename, contentType);
   if (kind !== "jpg" && kind !== "png") return null;
@@ -657,7 +670,7 @@ const ORGANISATION_WORD =
 const GENERIC_FILE_STEM =
   /^(?:img|image|scan|photo|picture|cert|certs|certificate|certificates|document|file|upload|dsc|pxl|screenshot|cam|camera)(?:[\s-]?\d+)?$/i;
 
-const REVIEW_TITLE = "Certificate (needs title review)";
+const REVIEW_TITLE = CERTIFICATE_REVIEW_TITLE;
 
 /** Strip accents so "Håkan Gustafsson" matches the same shape as "Hakan Gustafsson". */
 function foldPersonText(value: string) {
@@ -1213,7 +1226,121 @@ export type ApplyCertificateReadOptions = {
   diverFullName?: string | null;
   /** Appended to a review placeholder when one file contains several untitled tickets. */
   titleDisambiguator?: string;
+  /** This file's reads are one ticket, so the only row for the file should be updated. */
+  singleTicketInFile?: boolean;
 };
+
+const UNREAD_PLACEHOLDER_SOURCE = "source: unread-cert-placeholder";
+
+/**
+ * One row tied to the stored file, written before the background read.
+ * A later read updates it. A second finalize of the same file finds it and does not add another.
+ */
+export async function ensureCertificateFilePlaceholder(
+  supabase: SupabaseClient,
+  diverId: string,
+  storagePath: string,
+  extraSourceRefs?: string[],
+) {
+  const refs = certificateMatchSourceRefs(storagePath, extraSourceRefs);
+  const profile = await getDiverProfile(supabase, diverId);
+  const existing = profile.certifications.some((cert) => cert.source_ref && refs.has(cert.source_ref));
+  if (existing) return { created: false as const };
+  const added = await applyConversationalCvUpdate(
+    supabase,
+    diverId,
+    {
+      add_certifications: [
+        {
+          name: CERTIFICATE_REVIEW_TITLE,
+          source_ref: certificationDocumentSourceRef(storagePath),
+        },
+      ],
+    },
+    { sourceRef: "source: cert-read" },
+  );
+  if (!added.ok) {
+    console.error("certificate placeholder was not saved", added.errors.join("; "));
+  }
+  return { created: added.ok };
+}
+
+/**
+ * Remove a review row that never received a title or a date.
+ * The certificate file stays: the row's source ref is detached before delete, because
+ * removing a certification whose source ref is `file:` also deletes that file.
+ */
+export async function discardPlaceholderCertifications(
+  supabase: SupabaseClient,
+  diverId: string,
+  ids: string[],
+) {
+  const wanted = new Set(ids.filter(Boolean));
+  if (wanted.size === 0) return;
+  const profile = await getDiverProfile(supabase, diverId);
+  const drop = profile.certifications.filter(
+    (cert) => cert.id && wanted.has(cert.id) && isDatelessPlaceholder(cert),
+  );
+  if (drop.length === 0) return;
+  const detached = await applyConversationalCvUpdate(
+    supabase,
+    diverId,
+    {
+      update_certifications: drop.map((cert) => ({
+        match: { id: cert.id! },
+        patch: { source_ref: UNREAD_PLACEHOLDER_SOURCE },
+      })),
+    },
+    { sourceRef: "source: cert-read" },
+  );
+  if (!detached.ok) {
+    console.error("could not detach unread certificate placeholder", detached.errors.join("; "));
+    return;
+  }
+  // Saving certifications replaces every row, so the ids from `drop` are no longer valid.
+  const afterDetach = await getDiverProfile(supabase, diverId);
+  const detachedIds = afterDetach.certifications
+    .filter((cert) => cert.id && cert.source_ref === UNREAD_PLACEHOLDER_SOURCE && isDatelessPlaceholder(cert))
+    .map((cert) => cert.id!);
+  if (detachedIds.length === 0) return;
+  const removed = await applyConversationalCvUpdate(
+    supabase,
+    diverId,
+    { remove_certifications: detachedIds.map((id) => ({ id })) },
+    { sourceRef: "source: cert-read" },
+  );
+  if (!removed.ok) {
+    console.error("could not remove unread certificate placeholder", removed.errors.join("; "));
+  }
+}
+
+export async function discardUnreadCertificatePlaceholders(
+  supabase: SupabaseClient,
+  diverId: string,
+  storagePath: string,
+) {
+  const refs = certificateMatchSourceRefs(storagePath);
+  const profile = await getDiverProfile(supabase, diverId);
+  const ids = profile.certifications
+    .filter((cert) => cert.id && cert.source_ref && refs.has(cert.source_ref) && isDatelessPlaceholder(cert))
+    .map((cert) => cert.id!);
+  await discardPlaceholderCertifications(supabase, diverId, ids);
+}
+
+async function dropSpareCertificatePlaceholders(
+  supabase: SupabaseClient,
+  diverId: string,
+  storagePath: string,
+  extraSourceRefs?: string[],
+) {
+  const refs = certificateMatchSourceRefs(storagePath, extraSourceRefs);
+  const profile = await getDiverProfile(supabase, diverId);
+  const fileRows = profile.certifications.filter((cert) => cert.source_ref && refs.has(cert.source_ref));
+  const hasRealTicket = fileRows.some((row) => !isDatelessPlaceholder(row));
+  if (!hasRealTicket) return;
+  const ids = fileRows.filter((row) => row.id && isDatelessPlaceholder(row)).map((row) => row.id!);
+  await discardPlaceholderCertifications(supabase, diverId, ids);
+}
 
 async function diverFullNameForTitles(supabase: SupabaseClient, diverId: string) {
   const { data: userRow } = await supabase.from("users").select("full_name").eq("id", diverId).maybeSingle();
@@ -1298,28 +1425,44 @@ export async function applyCertificateRead(
 
   const profile = await getDiverProfile(supabase, diverId);
   const fileSourceRef = sourceFilePath ? certificationDocumentSourceRef(sourceFilePath) : undefined;
-  const allowedRefs = new Set([fileSourceRef, ...(options?.extraSourceRefs ?? [])].filter(Boolean));
+  const allowedRefs = certificateMatchSourceRefs(sourceFilePath, options?.extraSourceRefs);
   const candidates = fileSourceRef
     ? profile.certifications.filter((cert) => cert.source_ref && allowedRefs.has(cert.source_ref))
     : profile.certifications;
 
-  const names = [candidateName];
-  const matches = candidates.filter((cert) =>
-    certificateReadMatchesStoredTicket(cert, {
-      names,
-      cert_number: read.cert_number,
-      issuing_body: issuing_body ?? null,
-    }),
-  );
   // Two stored rows with the same title (e.g. an old and a renewed medical): only update when
   // the dates point at one of them, otherwise add a new row rather than overwrite the wrong one.
+  // A file read is narrower: it updates the placeholder or the row for that file, and does not
+  // touch a chat row that merely shares the title.
   let bestCert: (typeof profile.certifications)[number] | null = null;
-  if (matches.length === 1) {
-    bestCert = matches[0];
-  } else if (matches.length > 1) {
-    bestCert =
-      matches.find((cert) => (expiry_date && cert.expiry_date === expiry_date) || (issue_date && cert.issue_date === issue_date)) ??
-      null;
+  if (fileSourceRef) {
+    bestCert = chooseStoredRowForCertificateRead({
+      fileRows: candidates,
+      read: {
+        name: candidateName,
+        cert_number: read.cert_number,
+        issuing_body: issuing_body ?? null,
+        issue_date,
+        expiry_date,
+      },
+      singleTicket: options?.singleTicketInFile === true,
+    });
+  } else {
+    const names = [candidateName];
+    const matches = candidates.filter((cert) =>
+      certificateReadMatchesStoredTicket(cert, {
+        names,
+        cert_number: read.cert_number,
+        issuing_body: issuing_body ?? null,
+      }),
+    );
+    if (matches.length === 1) {
+      bestCert = matches[0];
+    } else if (matches.length > 1) {
+      bestCert =
+        matches.find((cert) => (expiry_date && cert.expiry_date === expiry_date) || (issue_date && cert.issue_date === issue_date)) ??
+        null;
+    }
   }
 
   const patchFields: Partial<{
@@ -1344,16 +1487,22 @@ export async function applyCertificateRead(
   } else if (lifetimeTicket) {
     patchFields.no_expiry = true;
   }
-  if (fileSourceRef) patchFields.source_ref = fileSourceRef;
-  if (
-    bestCert &&
-    isPersonCertificateTitle(bestCert.name, diverFullName) &&
-    candidateName !== bestCert.name
-  ) {
-    patchFields.name = candidateName;
+  if (bestCert && fileSourceRef) {
+    const ownFile = new Set(
+      certificateMatchSourceRefs(sourceFilePath).values(),
+    );
+    if (!bestCert.source_ref || ownFile.has(bestCert.source_ref) || isDatelessPlaceholder(bestCert)) {
+      patchFields.source_ref = fileSourceRef;
+    }
+  } else if (fileSourceRef) {
+    patchFields.source_ref = fileSourceRef;
+  }
+  if (bestCert) {
+    const nextName = preferredCertificateTitle(bestCert.name, candidateName);
+    if (nextName && nextName !== bestCert.name) patchFields.name = nextName;
   }
 
-  if (bestCert) {
+  if (bestCert?.id) {
     const updated = await applyConversationalCvUpdate(
       supabase,
       diverId,
@@ -1424,18 +1573,44 @@ export async function applyCertificateReads(
     options && "diverFullName" in options
       ? (options.diverFullName ?? null)
       : await diverFullNameForTitles(supabase, diverId);
+  const identities = reads.map((read) => {
+    const resolution = resolveCertificateTitle({
+      name: read.name,
+      issuingBody: read.issuing_body,
+      excerpt: read.excerpt,
+      fallbackName,
+      diverFullName,
+      certNumber: read.cert_number,
+      page: read.page,
+    });
+    return {
+      name: resolution.title,
+      cert_number: read.cert_number,
+      issue_date: read.issue_date,
+      expiry_date: read.expiry_date,
+    };
+  });
+  const singleTicketInFile = options?.singleTicketInFile ?? fileReadIsSingleTicket(identities);
   const results = [];
   for (let index = 0; index < reads.length; index += 1) {
     const read = reads[index];
     const titleDisambiguator =
-      reads.length > 1 ? (read.page ? `page ${read.page}` : `#${index + 1}`) : undefined;
+      !singleTicketInFile && reads.length > 1 ? (read.page ? `page ${read.page}` : `#${index + 1}`) : undefined;
     results.push(
       await applyCertificateRead(supabase, diverId, read, fallbackName, sourceFilePath, {
         ...options,
         diverFullName,
         titleDisambiguator,
+        singleTicketInFile,
       }),
     );
+  }
+  if (sourceFilePath && results.some((item) => item.ok)) {
+    try {
+      await dropSpareCertificatePlaceholders(supabase, diverId, sourceFilePath, options?.extraSourceRefs);
+    } catch (error) {
+      console.error("spare certificate placeholder cleanup failed", error);
+    }
   }
   return {
     ok: results.some((item) => item.ok),
