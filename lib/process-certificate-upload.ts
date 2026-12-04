@@ -1,8 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   applyCertificateReads,
+  discardUnreadCertificatePlaceholders,
+  ensureCertificateFilePlaceholder,
   isPersonCertificateTitle,
-  pdfCopyFromImage,
   readCertificatePack,
   type ApplyCertificateReadOptions,
   type CertificatePackReport,
@@ -88,6 +89,16 @@ export async function processCertificateFromBytes(
       readWarnings: [],
     };
   }
+  try {
+    await ensureCertificateFilePlaceholder(
+      supabase,
+      diverId,
+      result.path,
+      options?.apply?.extraSourceRefs,
+    );
+  } catch (placeholderError) {
+    console.error("certificate placeholder failed", placeholderError);
+  }
   const { reads, report } = await readCertificatePack(
     input.bytes,
     input.name,
@@ -104,19 +115,12 @@ export async function processCertificateFromBytes(
       savedNames.push(item && "savedName" in item && item.savedName ? item.savedName : "");
     });
     readWarnings.push(...applied.warnings, ...applied.errors);
-  }
-  const pdfCopy = await pdfCopyFromImage(input.bytes, input.name, input.contentType);
-  if (pdfCopy) {
-    await upsertDiverCertificateFile(
-      supabase,
-      diverId,
-      {
-        name: input.name.replace(/\.[a-z0-9]+$/i, ".pdf"),
-        bytes: pdfCopy,
-        contentType: "application/pdf",
-      },
-      fileList,
-    );
+  } else {
+    try {
+      await discardUnreadCertificatePlaceholders(supabase, diverId, result.path);
+    } catch (discardError) {
+      console.error("unread certificate placeholder cleanup failed", discardError);
+    }
   }
   const primary = reads[0];
   return {
