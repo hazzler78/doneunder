@@ -6,6 +6,14 @@ import { diverHasStoredCv } from "@/lib/diver-stored-cv";
 import { looksLikeMainCvFilename } from "@/lib/document-names";
 
 export const DEFERRED_CERT_ZERO_READ_SOURCE = "deferred_cert_zero_read";
+export const DEFERRED_CERT_READ_NOTE_SOURCE = "deferred_cert_read_note";
+
+/** One short note after a deferred read, instead of an upload-failure line. */
+export function buildDeferredCertReadNote(fileName: string, notes: string[]) {
+  const unique = [...new Set(notes.map((note) => note.trim()).filter(Boolean))].slice(0, 4);
+  if (unique.length === 0) return null;
+  return `I finished reading ${fileName}. ${unique.join(" ")}`.replace(/\s+/g, " ").trim();
+}
 
 export function buildDeferredCertZeroReadMessage(
   fileName: string,
@@ -77,5 +85,31 @@ export async function notifyDeferredCertZeroRead(
     metadata: { source: DEFERRED_CERT_ZERO_READ_SOURCE, fileName, cvMisroute },
   });
 
+  return { notified: true };
+}
+
+/** Tell the diver what a finished read skipped, without calling it an upload failure. */
+export async function notifyDeferredCertReadNotes(
+  supabase: SupabaseClient,
+  diverId: string,
+  fileName: string,
+  notes: string[],
+): Promise<{ notified: boolean }> {
+  const content = buildDeferredCertReadNote(fileName, notes);
+  if (!content) return { notified: false };
+  const thread =
+    (await getAgentThread(supabase, "web", diverId)) ??
+    (await upsertWorkspaceThread(supabase, {
+      userId: diverId,
+      role: "diver",
+      channel: "web",
+      externalChatId: diverId,
+    }));
+  await appendAgentMessage(supabase, {
+    threadId: thread.id,
+    role: "assistant",
+    content,
+    metadata: { source: DEFERRED_CERT_READ_NOTE_SOURCE, fileName },
+  });
   return { notified: true };
 }

@@ -40,6 +40,19 @@ export function formatProfileZodError(error: z.ZodError) {
     .join("; ");
 }
 
+/** Diver-facing text for a profile save that failed on the certifications field. */
+export function profileSaveErrorMessage(error: z.ZodError) {
+  const certIssues = error.issues.filter((issue) => issue.path[0] === "certifications");
+  if (certIssues.length > 0 && certIssues.length === error.issues.length) {
+    const tooBig = certIssues.some((issue) => issue.code === "too_big");
+    if (tooBig) {
+      return "I couldn't add every ticket from this file because your profile already has too many certificates. I left the ones already saved unchanged.";
+    }
+    return "I couldn't save a ticket from this file because one of the details was not valid. I left the certificates already on your profile unchanged. Check the name and dates, or send a clearer copy.";
+  }
+  return `Profile data could not be saved (${formatProfileZodError(error)})`;
+}
+
 export const experienceInputSchema = z.object({
   id: z.string().uuid().optional(),
   company: textWithDefault("Unknown"),
@@ -74,6 +87,49 @@ export const certificationInputSchema = z.object({
       "True when the ticket never expires (lifetime: HSE/IMCA/ADAS/IDSA diving tickets, bell, ALST, supervisor, Norwegian/Danish/Dutch/Swedish/French CAH approvals, welding, licences). False when it expires. Omit to decide from the ticket name.",
     ),
 });
+
+const CERTIFICATION_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Drop certificate entries that would fail profile validation, instead of failing
+ * the whole save with "certifications: Invalid input". Blank names are dropped
+ * rather than stored as the default word "Certification".
+ */
+export function salvageCertificationInputs(items: unknown[]): {
+  kept: DiverCertificationInput[];
+  dropped: string[];
+} {
+  if (!Array.isArray(items)) {
+    return {
+      kept: [],
+      dropped: ["The certificate list was not valid, so I did not change your certificates."],
+    };
+  }
+  const kept: DiverCertificationInput[] = [];
+  const dropped: string[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") {
+      dropped.push("I skipped an empty certificate entry.");
+      continue;
+    }
+    const raw = { ...(item as Record<string, unknown>) };
+    if (typeof raw.id !== "string" || !CERTIFICATION_UUID.test(raw.id)) delete raw.id;
+    const name = typeof raw.name === "string" ? raw.name.trim() : "";
+    if (!name) {
+      dropped.push("I skipped a certificate that had no name.");
+      continue;
+    }
+    raw.name = name;
+    const parsed = certificationInputSchema.safeParse(raw);
+    if (!parsed.success) {
+      dropped.push("I skipped a certificate because a detail on it was not valid.");
+      continue;
+    }
+    kept.push(parsed.data);
+  }
+  return { kept, dropped };
+}
 
 export const referenceInputSchema = z.object({
   id: z.string().uuid().optional(),

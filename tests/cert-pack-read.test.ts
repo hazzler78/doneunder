@@ -114,6 +114,25 @@ describe("runPackRead", () => {
     }
   });
 
+  it("collapses the same ticket repeated on every page of a merged PDF", async () => {
+    const plan = planPackBatches(["a ".repeat(40), "b ".repeat(40), "c ".repeat(40)], 3);
+    const result = await runPackRead(plan, {
+      readText: async (_text, pages) =>
+        pages.map((page) =>
+          normalizeRead({
+            name: "STCW",
+            issuing_body: "STCW",
+            page,
+            excerpt: "STCW",
+            source: "pdf-text",
+          }),
+        ),
+      readImages: async () => [],
+    });
+    assert.equal(result.reads.length, 1);
+    assert.equal(result.reads[0]?.name, "STCW");
+  });
+
   it("keeps separate tickets on different pages even when titles match", async () => {
     const plan = planPackBatches(["a ".repeat(50), "b ".repeat(50)], 2);
     const result = await runPackRead(plan, {

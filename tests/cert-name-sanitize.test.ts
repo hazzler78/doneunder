@@ -68,6 +68,19 @@ describe("resolveCertificateTitle", () => {
     assert.equal(resolved.rejectedPersonName, true);
   });
 
+  it("does not use a download filename as the certificate title", () => {
+    const fallback = "Diver_Gaurav_CV_compressed (1)-1.pdf";
+    const fromEmpty = resolveCertificateTitle({ name: "", fallbackName: fallback, diverFullName: "Gaurav Singh" });
+    assert.equal(fromEmpty.title, "");
+    const fromFile = resolveCertificateTitle({
+      name: "diver compressed (1)-1",
+      fallbackName: fallback,
+      diverFullName: "Gaurav Singh",
+    });
+    assert.equal(fromFile.title, "");
+    assert.doesNotMatch(`${fromEmpty.title} ${fromFile.title}`, /compressed|gaurav|\(1\)/i);
+  });
+
   it("falls back to a certificate-like filename", () => {
     const resolved = resolveCertificateTitle({
       name: HAKAN,
