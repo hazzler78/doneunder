@@ -10,7 +10,7 @@ const ISSUER_PREFIX =
   /^(?:opito|imca|hse|twi|oeuk|oguk|adas|idsa|dnv|abs)\s+/;
 
 const CERTIFICATE_SIGNAL =
-  /\b(bosiet|foet|cswip|medical|medic|huet|ebs|gwo|stcw|h2s|diver|ndt|first aid|offshore|surface|bell|scuba|weld)/;
+  /\b(bosiet|foet|cswip|medical|medic|huet|ebs|gwo|stcw|h2s|diver|ndt|first aid|offshore|surface|bell|scuba|weld|helideck|fire\s*fight)/;
 
 const FILE_EXTENSIONS = ["pdf", "png", "jpg", "jpeg"] as const;
 
@@ -65,10 +65,22 @@ export function certificateTitleHasSignal(name: string) {
   return CERTIFICATE_SIGNAL.test(certificateTitleCore(name));
 }
 
+/** Bare "STCW", "STCW Basic Safety", and "STCW Basic Safety Training" are one ticket. Other STCW courses are not. */
+function stcwBasicSafetyRank(name: string) {
+  const core = certificateTitleCore(name);
+  if (core === "stcw basic safety training") return 3;
+  if (core === "stcw basic safety") return 2;
+  if (core === "stcw") return 1;
+  return null;
+}
+
 export function sameCertificateTitle(left: string, right: string) {
   const a = certificateTitleCore(left);
   const b = certificateTitleCore(right);
-  return a.length >= 3 && a === b;
+  if (a.length >= 3 && a === b) return true;
+  const leftRank = stcwBasicSafetyRank(left);
+  const rightRank = stcwBasicSafetyRank(right);
+  return leftRank !== null && rightRank !== null;
 }
 
 function normalizedNumber(value: string | null | undefined) {
@@ -124,6 +136,11 @@ export function preferredCertificateTitle(stored: string, incoming: string) {
   if (!current || isPlaceholderCertificateTitle(current)) return next || current;
   if (!next) return current;
   if (sameCertificateTitle(current, next)) {
+    const leftRank = stcwBasicSafetyRank(current);
+    const rightRank = stcwBasicSafetyRank(next);
+    if (leftRank !== null && rightRank !== null && leftRank !== rightRank) {
+      return rightRank > leftRank ? next : current;
+    }
     const currentNorm = normalizedTitle(current);
     const nextNorm = normalizedTitle(next);
     const core = certificateTitleCore(current);

@@ -90,17 +90,19 @@ describe("resolveCertificateTitle", () => {
     assert.equal(resolved.title, "BOSIET with CA-EBS");
   });
 
-  it("falls back to the issuer when no certificate type can be read", () => {
+  it("asks for the certificate name instead of using the issuer", () => {
     const resolved = resolveCertificateTitle({
       name: HAKAN,
       issuingBody: "OPITO",
       fallbackName: "IMG_4521.jpg",
       diverFullName: HAKAN,
     });
-    assert.equal(resolved.title, "OPITO");
+    assert.match(resolved.title, /needs title review/i);
     assert.equal(resolved.needsReview, true);
+    assert.equal(resolved.rejectedPersonName, true);
     assert.match(resolved.reviewNote ?? "", /person's name/i);
-    assert.doesNotMatch(resolved.title, /Håkan|Gustaf/);
+    assert.doesNotMatch(resolved.title, /OPITO|Håkan|Gustaf/);
+    assert.doesNotMatch(resolved.reviewNote ?? "", /OPITO/);
   });
 
   it("flags a review title instead of storing the holder when nothing else is printed", () => {
@@ -139,5 +141,153 @@ describe("certificationNameForStorage", () => {
     });
     assert.ok("name" in stored);
     if ("name" in stored) assert.equal(stored.name, "CSWIP 3.1U");
+  });
+});
+
+const HERMES = "Hermes Demo";
+const ACADEMY = "Example Offshore Academy";
+
+describe("certificate vocabulary is not a person's name", () => {
+  const titles = [
+    "Helideck Firefighting",
+    "Fire Fighting",
+    "Basic Safety",
+    "Safety Training",
+    "Medical Awareness",
+    "Sea Survival",
+    "Helideck",
+    "Offshore Safety",
+    "First Aid",
+    "Training Certificate",
+  ];
+
+  for (const title of titles) {
+    it(`keeps "${title}"`, () => {
+      assert.equal(isPersonCertificateTitle(title, HERMES, HERMES), false);
+      assert.equal(isPersonCertificateTitle(title), false);
+      const resolved = resolveCertificateTitle({
+        name: title,
+        issuingBody: ACADEMY,
+        holderName: HERMES,
+        diverFullName: HERMES,
+        excerpt: `${title}. Holder ${HERMES}. Issued by ${ACADEMY}.`,
+      });
+      assert.equal(resolved.title, title);
+      assert.equal(resolved.rejectedPersonName, false);
+      assert.equal(resolved.needsReview, false);
+      assert.equal(resolved.reviewNote, null);
+      assert.doesNotMatch(resolved.title, /academy/i);
+    });
+  }
+
+  it("keeps Helideck Firefighting when the model also put that phrase in holder_name", () => {
+    assert.equal(isPersonCertificateTitle("Helideck Firefighting", HERMES, "Helideck Firefighting"), false);
+    const resolved = resolveCertificateTitle({
+      name: "Helideck Firefighting",
+      issuingBody: ACADEMY,
+      holderName: "Helideck Firefighting",
+      diverFullName: HERMES,
+    });
+    assert.equal(resolved.title, "Helideck Firefighting");
+  });
+
+  it("does not use the issuing body when the title really is the holder", () => {
+    const resolved = resolveCertificateTitle({
+      name: HERMES,
+      issuingBody: ACADEMY,
+      holderName: HERMES,
+      diverFullName: HERMES,
+      certNumber: "EX-TEST-0302",
+    });
+    assert.match(resolved.title, /needs title review/i);
+    assert.equal(resolved.needsReview, true);
+    assert.equal(resolved.rejectedPersonName, true);
+    assert.match(resolved.reviewNote ?? "", /person's name/i);
+    assert.match(resolved.reviewNote ?? "", /confirm|tell me the certificate name/i);
+    assert.doesNotMatch(resolved.title, /academy|example/i);
+    assert.doesNotMatch(resolved.reviewNote ?? "", /Example Offshore Academy/);
+  });
+
+  it("matches the holder printed on the document when the profile name is absent", () => {
+    const resolved = resolveCertificateTitle({
+      name: HERMES,
+      issuingBody: ACADEMY,
+      holderName: HERMES,
+    });
+    assert.match(resolved.title, /needs title review/i);
+    assert.doesNotMatch(resolved.title, /academy/i);
+    assert.equal(isPersonCertificateTitle(HERMES, null, HERMES), true);
+  });
+
+  it("does not rewrite a different person's name into the issuing body", () => {
+    const resolved = resolveCertificateTitle({
+      name: "Jane Smith",
+      issuingBody: ACADEMY,
+      holderName: HERMES,
+      diverFullName: HERMES,
+    });
+    assert.equal(resolved.title, "Jane Smith");
+    assert.equal(resolved.needsReview, false);
+    assert.doesNotMatch(resolved.title, /academy/i);
+  });
+
+  it("still refuses a person-shaped title when nobody to compare is known", () => {
+    assert.equal(isPersonCertificateTitle("Jane Smith"), true);
+    const resolved = resolveCertificateTitle({
+      name: "Jane Smith",
+      issuingBody: ACADEMY,
+    });
+    assert.match(resolved.title, /needs title review/i);
+    assert.doesNotMatch(resolved.title, /academy/i);
+  });
+
+  it("does not store the issuing body when that is the only title", () => {
+    const resolved = resolveCertificateTitle({
+      name: ACADEMY,
+      issuingBody: ACADEMY,
+      holderName: HERMES,
+      diverFullName: HERMES,
+      excerpt: `This is to certify that ${HERMES} has completed the course.`,
+    });
+    assert.match(resolved.title, /needs title review/i);
+    assert.equal(resolved.needsReview, true);
+    assert.match(resolved.reviewNote ?? "", /issuing body/i);
+    assert.doesNotMatch(resolved.title, /academy/i);
+  });
+});
+
+describe("STCW Basic Safety Training title", () => {
+  it("keeps the full title", () => {
+    const resolved = resolveCertificateTitle({
+      name: "STCW Basic Safety Training",
+      issuingBody: ACADEMY,
+      holderName: HERMES,
+      diverFullName: HERMES,
+      certNumber: "EX-TEST-0301",
+    });
+    assert.equal(resolved.title, "STCW Basic Safety Training");
+    assert.equal(resolved.rejectedPersonName, false);
+    assert.equal(resolved.needsReview, false);
+  });
+
+  it("expands a short STCW read when the page text has the full title", () => {
+    const resolved = resolveCertificateTitle({
+      name: "STCW",
+      excerpt: "STCW Basic Safety Training. Certificate number EX-TEST-0301. Holder Hermes Demo.",
+      issuingBody: "Example Maritime College",
+      holderName: HERMES,
+      diverFullName: HERMES,
+    });
+    assert.equal(resolved.title, "STCW Basic Safety Training");
+  });
+
+  it("does not expand a different STCW course", () => {
+    const resolved = resolveCertificateTitle({
+      name: "STCW Advanced Fire Fighting",
+      excerpt: "STCW Advanced Fire Fighting",
+      diverFullName: HERMES,
+      holderName: HERMES,
+    });
+    assert.equal(resolved.title, "STCW Advanced Fire Fighting");
   });
 });
