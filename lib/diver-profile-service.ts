@@ -20,6 +20,8 @@ import {
   diverProfilePayloadSchema,
   emptyDiverProfileScalars,
   formatProfileZodError,
+  profileSaveErrorMessage,
+  salvageCertificationInputs,
   polishedCvJsonSchema,
 } from "@/lib/diver-profile";
 import { certificationNameForStorage, sanitizeParsedCertificationName } from "@/lib/cert-text";
@@ -725,7 +727,7 @@ export async function persistMissingChildRowsFromJson(supabase: DbClient, diverI
 function parseProfilePayload(rawPayload: DiverProfilePayload): DiverProfilePayload {
   const parsed = diverProfilePayloadSchema.safeParse(normalizeProfilePayloadForSave(rawPayload));
   if (!parsed.success) {
-    throw new Error(`Profile data could not be saved (${formatProfileZodError(parsed.error)})`);
+    throw new Error(profileSaveErrorMessage(parsed.error));
   }
   return parsed.data;
 }
@@ -771,6 +773,135 @@ async function insertExperienceRows(
     })),
   );
   if (error) throw new Error(error.message);
+}
+
+/** Rebuild the living CV text from the rows already stored. Does not rewrite those rows. */
+export async function syncPolishedCvDocument(supabase: DbClient, diverId: string) {
+  const current = await getDiverProfile(supabase, diverId);
+  const payload = toSaveablePayload(current);
+  const polished_cv_json = syncPolishedCvJson(payload);
+  const polished_cv_markdown = buildPolishedCvMarkdown({ ...payload, polished_cv_json });
+  const { error } = await supabase
+    .from("diver_profiles")
+    .update({
+      polished_cv_json,
+      polished_cv_markdown,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("user_id", diverId);
+  if (error) throw new Error(error.message);
+  return getDiverProfile(supabase, diverId);
+}
+
+async function nextCertificationSortOrder(supabase: DbClient, diverId: string) {
+  const { data, error } = await supabase
+    .from("diver_certifications")
+    .select("sort_order")
+    .eq("diver_id", diverId)
+    .order("sort_order", { ascending: false })
+    .limit(1);
+  if (error) throw new Error(error.message);
+  const top = Number((data ?? [])[0]?.sort_order ?? -1);
+  return Number.isFinite(top) ? top + 1 : 0;
+}
+
+function certificationInsertRow(
+  diverId: string,
+  item: DiverCertificationInput,
+  sortOrder: number,
+  nowIso: string,
+) {
+  return {
+    diver_id: diverId,
+    name: item.name,
+    issue_date: normalizeDate(item.issue_date),
+    expiry_date: storableExpiryDate(item.issue_date, item.expiry_date),
+    expiry_confirmed: item.expiry_confirmed ?? false,
+    ...(typeof item.no_expiry === "boolean" ? { no_expiry: item.no_expiry } : {}),
+    cert_number: item.cert_number || null,
+    issuing_body: item.issuing_body || null,
+    sort_order: sortOrder,
+    source: item.source ?? "ai",
+    source_ref: item.source_ref || null,
+    updated_at: nowIso,
+  };
+}
+
+/** Add one certificate row. Does not delete or copy the diver's other certificates. */
+export async function insertDiverCertification(
+  supabase: DbClient,
+  diverId: string,
+  item: DiverCertificationInput,
+) {
+  const salvaged = salvageCertificationInputs([item]);
+  const kept = salvaged.kept[0];
+  if (!kept) {
+    return { ok: false as const, error: salvaged.dropped[0] ?? "That certificate could not be saved." };
+  }
+  const nowIso = new Date().toISOString();
+  const sortOrder = await nextCertificationSortOrder(supabase, diverId);
+  const { error } = await supabase
+    .from("diver_certifications")
+    .insert(certificationInsertRow(diverId, kept, sortOrder, nowIso));
+  if (error) return { ok: false as const, error: error.message };
+  await syncPolishedCvDocument(supabase, diverId);
+  return { ok: true as const, warnings: salvaged.dropped };
+}
+
+/**
+ * Update and insert certificate rows in place.
+ * A certificate upload must not delete the diver's rows and insert them again:
+ * that race wrote two copies, one with the CV import batch and one without.
+ */
+export async function applyCertificateRowChanges(
+  supabase: DbClient,
+  diverId: string,
+  changes: {
+    inserts: DiverCertificationInput[];
+    updates: Array<{ id: string; patch: Partial<DiverCertificationInput> }>;
+  },
+) {
+  const warnings: string[] = [];
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  for (const update of changes.updates) {
+    if (!update.id) continue;
+    const patch: Record<string, unknown> = { updated_at: nowIso, source: "ai" };
+    if (update.patch.name?.trim()) patch.name = update.patch.name.trim();
+    if (update.patch.cert_number?.trim()) patch.cert_number = update.patch.cert_number.trim();
+    if (update.patch.issuing_body?.trim()) patch.issuing_body = update.patch.issuing_body.trim();
+    if (update.patch.issue_date?.trim()) patch.issue_date = normalizeDate(update.patch.issue_date);
+    if (update.patch.expiry_date?.trim()) {
+      patch.expiry_date = storableExpiryDate(update.patch.issue_date, update.patch.expiry_date);
+      patch.expiry_confirmed = false;
+    }
+    if (typeof update.patch.no_expiry === "boolean") patch.no_expiry = update.patch.no_expiry;
+    if (update.patch.expiry_confirmed !== undefined) patch.expiry_confirmed = update.patch.expiry_confirmed;
+    if (update.patch.source_ref?.trim()) patch.source_ref = update.patch.source_ref.trim();
+    if (Object.keys(patch).length <= 2) continue;
+    const { error } = await supabase
+      .from("diver_certifications")
+      .update(patch)
+      .eq("id", update.id)
+      .eq("diver_id", diverId);
+    if (error) throw new Error(error.message);
+    changed = true;
+  }
+
+  const inserts = salvageCertificationInputs(changes.inserts);
+  warnings.push(...inserts.dropped);
+  if (inserts.kept.length > 0) {
+    let sortOrder = await nextCertificationSortOrder(supabase, diverId);
+    const { error } = await supabase.from("diver_certifications").insert(
+      inserts.kept.map((item) => certificationInsertRow(diverId, item, sortOrder++, nowIso)),
+    );
+    if (error) throw new Error(error.message);
+    changed = true;
+  }
+
+  if (changed) await syncPolishedCvDocument(supabase, diverId);
+  return { warnings };
 }
 
 export async function saveDiverProfile(

@@ -166,11 +166,12 @@ function pageRange(pages: number[]) {
 export { pageRange as formatPageRanges };
 
 function dedupeKey(read: CertificateRead) {
+  // Page is not part of the identity. The same ticket printed on many pages of a
+  // merged PDF is one certificate. Different issuers or dates stay separate.
   return [
     (read.name || "").toLowerCase().replace(/\s+/g, " ").trim(),
     (read.issuing_body || "").toLowerCase().replace(/\s+/g, " ").trim(),
     (read.cert_number || "").toLowerCase(),
-    typeof read.page === "number" && read.page > 0 ? String(read.page) : "",
     read.expiry_date || "",
     read.issue_date || "",
   ].join("|");

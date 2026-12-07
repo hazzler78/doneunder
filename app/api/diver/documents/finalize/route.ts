@@ -22,7 +22,7 @@ import {
 } from "@/lib/diver-storage-upload";
 import { DEFAULT_PACK_DEADLINE_MS } from "@/lib/cert-pack-read";
 import { logDiverUploadFailure } from "@/lib/upload-failure-log";
-import { notifyDeferredCertZeroRead } from "@/lib/deferred-cert-read-followup";
+import { notifyDeferredCertReadNotes, notifyDeferredCertZeroRead } from "@/lib/deferred-cert-read-followup";
 import { logAgentInteraction } from "@/lib/audit";
 import {
   certificatePanelCvMisrouteLooksLike,
@@ -90,7 +90,15 @@ async function readCertificatePackInBackground(
     { deadlineMs: BACKGROUND_READ_DEADLINE_MS },
   );
   if (reads.length > 0) {
-    await applyCertificateReads(supabase, diverId, reads, input.fileName, input.storagePath);
+    const applied = await applyCertificateReads(supabase, diverId, reads, input.fileName, input.storagePath);
+    const notes = [...applied.warnings, ...applied.errors];
+    if (notes.length > 0) {
+      try {
+        await notifyDeferredCertReadNotes(supabase, diverId, input.fileName, notes);
+      } catch (noteError) {
+        console.error("deferred cert read note failed", { diverId, fileName: input.fileName, noteError });
+      }
+    }
   } else {
     try {
       await discardUnreadCertificatePlaceholders(supabase, diverId, input.storagePath);

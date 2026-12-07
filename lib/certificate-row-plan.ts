@@ -240,3 +240,148 @@ export function fileReadIsSingleTicket(reads: CertificateIdentity[]) {
   const weak = collapsed.length - strong.length;
   return strong.length === 1 && weak >= 1;
 }
+
+/** "Certification" with nothing else on the page is not a ticket. */
+export function isGenericCertificateTitle(name: string) {
+  const core = certificateTitleCore(name);
+  return /^(certification|certificate|cert|ticket)$/.test(core);
+}
+
+/**
+ * What to keep from one file. Identical tickets on many pages collapse.
+ * A file that is one real ticket plus a weak alias (an issuer line) stays one ticket.
+ * Two real tickets stay two.
+ */
+export function readsToStore<T extends CertificateIdentity>(reads: T[], singleTicket?: boolean): T[] {
+  const named = reads.filter((read) => read.name.trim());
+  if (named.length === 0) return [];
+  const collapsed = collapseCertificateReads(named);
+  const single = singleTicket ?? fileReadIsSingleTicket(named);
+  if (!single || collapsed.length <= 1) return collapsed;
+
+  const strong = collapsed.filter((read) => certificateTitleHasSignal(read.name));
+  const primary = { ...(strong[0] ?? collapsed[0]) };
+  for (const other of collapsed) {
+    if (!primary.cert_number?.trim() && other.cert_number?.trim()) primary.cert_number = other.cert_number;
+    if (!primary.issuing_body?.trim() && other.issuing_body?.trim()) primary.issuing_body = other.issuing_body;
+    if (!primary.issue_date?.trim() && other.issue_date?.trim()) primary.issue_date = other.issue_date;
+    if (!primary.expiry_date?.trim() && other.expiry_date?.trim()) primary.expiry_date = other.expiry_date;
+    primary.name = preferredCertificateTitle(primary.name, other.name);
+  }
+  return [primary];
+}
+
+export type CertificateMergeRead = CertificateIdentity & {
+  no_expiry?: boolean | null;
+  expiry_confirmed?: boolean;
+};
+
+export type CertificateMergePlan = {
+  inserts: CertificateMergeRead[];
+  updates: Array<{ id: string; patch: Partial<CertificateMergeRead> }>;
+  /** Diver-facing notes. One line per kind of skip, not one per page. */
+  skipped: string[];
+};
+
+function fillMissing(stored: CertificateIdentity, read: CertificateMergeRead): Partial<CertificateMergeRead> {
+  const patch: Partial<CertificateMergeRead> = {};
+  const nextName = preferredCertificateTitle(stored.name, read.name);
+  if (nextName && nextName !== stored.name.trim()) patch.name = nextName;
+  if (!stored.cert_number?.trim() && read.cert_number?.trim()) patch.cert_number = read.cert_number.trim();
+  if (!stored.issuing_body?.trim() && read.issuing_body?.trim()) patch.issuing_body = read.issuing_body.trim();
+  if (!stored.issue_date?.trim() && read.issue_date?.trim()) patch.issue_date = read.issue_date;
+  if (!stored.expiry_date?.trim() && read.expiry_date?.trim()) {
+    patch.expiry_date = read.expiry_date;
+    patch.expiry_confirmed = false;
+    patch.no_expiry = false;
+  } else if (read.no_expiry === true && !stored.expiry_date?.trim()) {
+    patch.no_expiry = true;
+  }
+  return patch;
+}
+
+/**
+ * Merge reads into certificates already on the profile, including tickets that
+ * came from a CV import (a different source ref). Same name + number + dates
+ * update the existing row. A different expiry is a renewal and stays a new row.
+ * Existing duplicate rows are left for a person to clean up; this does not delete them.
+ */
+export function planCertificateUploadMerge(input: {
+  existing: StoredCertificateRow[];
+  reads: CertificateMergeRead[];
+  fileSourceRefs?: ReadonlySet<string> | string[];
+  /** When set, overrides the single-ticket check. Omit to decide from the reads. */
+  singleTicket?: boolean;
+}): CertificateMergePlan {
+  const refs = input.fileSourceRefs instanceof Set ? input.fileSourceRefs : new Set(input.fileSourceRefs ?? []);
+  const stored = readsToStore(input.reads, input.singleTicket);
+  const consumed = new Set<string>();
+  const inserts: CertificateMergeRead[] = [];
+  const updates: CertificateMergePlan["updates"] = [];
+  let matchedExisting = 0;
+  let skippedGeneric = 0;
+
+  const placeholders = input.existing.filter(
+    (row) => row.id && isDatelessPlaceholder(row) && row.source_ref && refs.has(row.source_ref),
+  );
+
+  for (const read of stored) {
+    if (
+      isGenericCertificateTitle(read.name) &&
+      !read.cert_number?.trim() &&
+      !read.issue_date?.trim() &&
+      !read.expiry_date?.trim()
+    ) {
+      skippedGeneric += 1;
+      continue;
+    }
+
+    const match = input.existing.find(
+      (row) =>
+        row.id &&
+        !consumed.has(row.id) &&
+        !isDatelessPlaceholder(row) &&
+        readsRepresentSameCertificate(row, read),
+    );
+    if (match?.id) {
+      consumed.add(match.id);
+      matchedExisting += 1;
+      const patch = fillMissing(match, read);
+      if (Object.keys(patch).length > 0) updates.push({ id: match.id, patch });
+      continue;
+    }
+
+    const placeholder = placeholders.find((row) => row.id && !consumed.has(row.id));
+    if (placeholder?.id) {
+      consumed.add(placeholder.id);
+      updates.push({
+        id: placeholder.id,
+        patch: {
+          name: read.name,
+          cert_number: read.cert_number?.trim() || undefined,
+          issuing_body: read.issuing_body?.trim() || undefined,
+          issue_date: read.issue_date?.trim() || undefined,
+          expiry_date: read.expiry_date?.trim() || undefined,
+          ...(read.expiry_date?.trim() ? { expiry_confirmed: false, no_expiry: false } : {}),
+          ...(read.no_expiry === true && !read.expiry_date?.trim() ? { no_expiry: true } : {}),
+        },
+      });
+      continue;
+    }
+
+    inserts.push(read);
+  }
+
+  const skipped: string[] = [];
+  if (matchedExisting > 0) {
+    skipped.push(
+      matchedExisting === 1
+        ? "That ticket is already on your profile, so I didn't add another copy."
+        : "Those tickets are already on your profile, so I didn't add another copy.",
+    );
+  }
+  if (skippedGeneric > 0) {
+    skipped.push("I skipped a page that only said Certification and had no number or dates.");
+  }
+  return { inserts, updates, skipped };
+}
