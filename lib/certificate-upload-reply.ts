@@ -127,7 +127,7 @@ export function buildCertificateUploadAssistantReply(files: CertificateUploadSum
     .slice(0, 5);
   const titleNotes = files
     .flatMap((file) => (Array.isArray(file.readWarnings) ? file.readWarnings : []))
-    .filter((note): note is string => typeof note === "string" && /person's name/i.test(note))
+    .filter((note): note is string => typeof note === "string" && /person's name|issuing body/i.test(note))
     .map((note) => note.slice(0, 280))
     .slice(0, 5);
 

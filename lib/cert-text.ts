@@ -54,6 +54,8 @@ export type CertificateRead = {
   page?: number | null;
   /** Set when a read date was rejected (for example expiry before issue). */
   date_warning?: string | null;
+  /** Holder printed on the ticket. Used to reject person-name titles. Not stored as the certificate name. */
+  holder_name?: string | null;
 };
 
 /** Per model call (one text batch or a few page images), not per file. */
@@ -201,6 +203,7 @@ export function normalizeRead(partial: Partial<CertificateRead> & { excerpt?: st
     unreadable: Boolean(partial.unreadable) && !partial.expiry_date && !partial.issue_date && !partial.name,
     page: typeof partial.page === "number" && partial.page > 0 ? partial.page : null,
     date_warning: dates.warning ?? partial.date_warning ?? null,
+    holder_name: partial.holder_name?.trim() || null,
   };
 }
 
@@ -513,6 +516,7 @@ async function readImageWithVision(
         excerpt: object.visible_text,
         source: "vision",
         unreadable: object.unreadable,
+        holder_name: object.holder_name,
       });
       if (read.unreadable && !read.name && !read.expiry_date && !read.issue_date) {
         console.error(
@@ -670,6 +674,13 @@ export async function pdfCopyFromImage(bytes: Buffer, filename: string, contentT
 const CERTIFICATE_SIGNAL =
   /\b(diver|divers|medic|medical|certificate|certification|ticket|diving|first\s*aid|oxygen|supervisor|bosiet|foet|imca|hse|opito|aed|provider|cswip|offshore|huet|ca[\s-]*ebs|\bebs\b|gwo|stcw|ndt|welder|welding|alst|idsa|adas|escape|chute|competence|competency|inspector|hyperbar|scuba|saturation|\bbell\b|surface|supplied|oguk|oeuk|mist|\bh2s\b|fitness|pcn|underwater|commercial|norwegian|danish|swedish|dutch|approval|licence|license|chamber|top[\s-]*up)\b/i;
 
+/**
+ * Course words. Title case ("Helideck Firefighting") is a certificate, not a person's name.
+ * Medical, offshore, first aid and certificate are also in CERTIFICATE_SIGNAL.
+ */
+const CERTIFICATE_VOCABULARY =
+  /\b(fire\s*-?\s*fight(?:ing|er)?|\bfire\b|safety|training|medical|awareness|survival|helideck|offshore|first\s*aid|certificates?|certification|advanced|elementary|refresher|proficiency)\b/i;
+
 const ORGANISATION_WORD =
   /\b(ltd|limited|inc|llc|plc|register|authority|institute|academy|training|group|services|international|association|board|council|university|college|school|clinic|hospital|centre|center|veritas|lloyd|dnv|bureau)\b/i;
 
@@ -726,6 +737,10 @@ function hasCertificateSignal(value: string) {
   return CERTIFICATE_SIGNAL.test(value);
 }
 
+function hasCertificateVocabulary(value: string) {
+  return hasCertificateSignal(value) || CERTIFICATE_VOCABULARY.test(value);
+}
+
 export function isReviewPlaceholder(title: string) {
   return title.trim().toLowerCase().startsWith(REVIEW_TITLE.toLowerCase());
 }
@@ -733,7 +748,7 @@ export function isReviewPlaceholder(title: string) {
 function looksLikePersonName(name: string) {
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > 80) return false;
-  if (hasCertificateSignal(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
+  if (hasCertificateVocabulary(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
   if (/\d/.test(trimmed)) return false;
   const tokens = foldPersonText(trimmed).split(/\s+/).filter(Boolean);
   if (tokens.length === 0 || tokens.length > 5) return false;
@@ -750,7 +765,7 @@ function looksLikePersonName(name: string) {
 
 export function certificationNameMatchesDiver(name: string, diverFullName?: string | null) {
   if (!diverFullName?.trim() || !name.trim()) return false;
-  if (hasCertificateSignal(name) || ORGANISATION_WORD.test(name)) return false;
+  if (hasCertificateVocabulary(name) || ORGANISATION_WORD.test(name)) return false;
   const leftTokens = nameTokens(name);
   const rightTokens = nameTokens(diverFullName);
   if (leftTokens.length === 0 || rightTokens.length < 2) return false;
@@ -764,31 +779,54 @@ export function certificationNameMatchesDiver(name: string, diverFullName?: stri
   return hits >= 2;
 }
 
-/** True when a stored or read title is a person's name rather than a certificate. */
-export function isPersonCertificateTitle(name: string, diverFullName?: string | null) {
-  const trimmed = name.trim();
-  if (!trimmed) return false;
-  if (hasCertificateSignal(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
-  return looksLikePersonName(trimmed) || certificationNameMatchesDiver(trimmed, diverFullName);
+function knownPeople(diverFullName?: string | null, holderName?: string | null) {
+  return [diverFullName, holderName].filter((value): value is string => Boolean(value?.trim()));
 }
 
-function stripHolderFromTitle(title: string, diverFullName?: string | null) {
+/**
+ * True when a stored or read title is a person's name rather than a certificate.
+ * Certificate words (Helideck, Firefighting, Safety, Training, and the rest of
+ * CERTIFICATE_VOCABULARY) are never a person. When the document holder or the
+ * diver's profile name is known, the title is a person only if it matches one of them.
+ */
+export function isPersonCertificateTitle(
+  name: string,
+  diverFullName?: string | null,
+  holderName?: string | null,
+) {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (hasCertificateVocabulary(trimmed) || ORGANISATION_WORD.test(trimmed)) return false;
+  const people = knownPeople(diverFullName, holderName);
+  if (people.some((person) => certificationNameMatchesDiver(trimmed, person))) return true;
+  if (people.length > 0) return false;
+  return looksLikePersonName(trimmed);
+}
+
+function stripHolderFromTitle(title: string, diverFullName?: string | null, holderName?: string | null) {
   const words = title.split(/\s+/).filter(Boolean);
   if (words.length === 0) return "";
-  const diver = nameTokens(diverFullName ?? "");
-  const surname = diver[diver.length - 1];
+  const people = knownPeople(diverFullName, holderName).map((person) => nameTokens(person));
   const drop = new Set<number>();
   const folded = words.map((word) => nameTokens(word)[0] ?? "");
   for (let index = 0; index < words.length; index += 1) {
     const token = folded[index] ?? "";
     if (!token) continue;
-    if (surname && token.length >= 4 && (token === surname || tokensClose(token, surname))) drop.add(index);
-    if (diver.includes(token) && token.length >= 4) drop.add(index);
+    for (const person of people) {
+      const surname = person[person.length - 1];
+      if (surname && token.length >= 4 && (token === surname || tokensClose(token, surname))) drop.add(index);
+      if (person.includes(token) && token.length >= 4) drop.add(index);
+    }
   }
   for (let index = 0; index < words.length; index += 1) {
     for (let length = 2; length <= 4 && index + length <= words.length; length += 1) {
       const slice = words.slice(index, index + length).join(" ");
-      if (looksLikePersonName(slice) || certificationNameMatchesDiver(slice, diverFullName)) {
+      const people = knownPeople(diverFullName, holderName);
+      const matchesHolder = people.some((person) => certificationNameMatchesDiver(slice, person));
+      // With a known holder, only that person's name is stripped. Otherwise a title-case
+      // course fragment such as "Advanced Fire" would be removed.
+      const unknownPerson = people.length === 0 && looksLikePersonName(slice);
+      if (matchesHolder || unknownPerson) {
         for (let cursor = index; cursor < index + length; cursor += 1) drop.add(cursor);
       }
     }
@@ -868,8 +906,9 @@ const PRINTED_TITLE_RULES: Array<{ pattern: RegExp; label: (raw: string) => stri
     label: (raw) => (/\bbasic\b/i.test(raw) ? "GWO Basic Safety Training" : "GWO"),
   },
   {
-    pattern: /\bSTCW\b(?:\s+basic\s+safety)?/gi,
-    label: (raw) => (/\bbasic\b/i.test(raw) ? "STCW Basic Safety" : "STCW"),
+    pattern: /\bSTCW\b(?:\s+basic\s+safety(?:\s+training)?)?/gi,
+    label: (raw) =>
+      /\btraining\b/i.test(raw) ? "STCW Basic Safety Training" : /\bbasic\b/i.test(raw) ? "STCW Basic Safety" : "STCW",
   },
   {
     pattern: /\bH2S\b(?:\s+awareness)?/gi,
@@ -918,12 +957,16 @@ export function looksLikeFilenameTitle(name: string) {
   return FILENAME_TITLE.test(trimmed);
 }
 
-function filenameAsCertificateTitle(fallbackName?: string | null, diverFullName?: string | null) {
+function filenameAsCertificateTitle(
+  fallbackName?: string | null,
+  diverFullName?: string | null,
+  holderName?: string | null,
+) {
   const stem = filenameStem(fallbackName);
   if (!stem || GENERIC_FILE_STEM.test(stem)) return null;
-  const stripped = stripHolderFromTitle(stem, diverFullName);
+  const stripped = stripHolderFromTitle(stem, diverFullName, holderName);
   const candidate = stripped || stem;
-  if (!candidate || GENERIC_FILE_STEM.test(candidate) || isPersonCertificateTitle(candidate, diverFullName)) {
+  if (!candidate || GENERIC_FILE_STEM.test(candidate) || isPersonCertificateTitle(candidate, diverFullName, holderName)) {
     return null;
   }
   return printedCertificateTitle(candidate);
@@ -934,22 +977,49 @@ export type CertificateTitleResolution = {
   title: string;
   /** The read title was a person's name and was not kept. */
   rejectedPersonName: boolean;
-  /** Fallback is weak (issuer only, plain filename, or a review label) and should be confirmed. */
+  /** Fallback is a review label or an uncertain filename and should be confirmed. */
   needsReview: boolean;
   reviewNote: string | null;
 };
 
 function personTitleNote(original: string, saved: string | null) {
   const shown = original.trim() || "the holder's name";
-  if (saved) {
+  if (saved && !isReviewPlaceholder(saved)) {
     return `The read title "${shown}" is a person's name, so this ticket was saved as "${saved}". Please confirm the certificate name.`;
   }
   return `The read title "${shown}" is a person's name, so it was not used as the certificate title. Please tell me the certificate name (for example BOSIET with CA-EBS, CSWIP 3.1U, or Offshore Medical).`;
 }
 
+function issuerTitleNote(original: string) {
+  const shown = original.trim() || "the issuing body";
+  return `The read title "${shown}" is the issuing body, not the certificate name. Please tell me the certificate name.`;
+}
+
+/** "STCW" or "STCW Basic Safety" grows to the full phrase when the page text has it. Other titles stay as read. */
+function expandStcwTitle(title: string, context: string) {
+  const current = normalizedTitle(title);
+  if (!/^stcw(?: basic safety(?: training)?)?$/.test(current)) return title.trim();
+  const source = `${title}\n${context}`;
+  if (/\bstcw\s+basic\s+safety\s+training\b/i.test(source)) return "STCW Basic Safety Training";
+  if (current === "stcw" && /\bstcw\s+basic\s+safety\b/i.test(source)) return "STCW Basic Safety";
+  return title.trim();
+}
+
+function isIssuingBodyTitle(title: string, issuingBody?: string | null) {
+  const titleKey = normalizedTitle(title);
+  const bodyKey = normalizedTitle(issuingBody);
+  return Boolean(titleKey && bodyKey && titleKey === bodyKey);
+}
+
+function keptCertificateTitle(title: string, context: string) {
+  const printed = printedCertificateTitle(title);
+  const printedKeepsWords = Boolean(printed) && normalizedTitle(printed).length >= normalizedTitle(title).length;
+  return expandStcwTitle(printedKeepsWords && printed ? printed : title, `${title}\n${context}`);
+}
+
 /**
  * Choose a certificate title. A holder's name, including accented names such as
- * "Håkan Gustafsson", is never returned.
+ * "Håkan Gustafsson", is never returned. The issuing body is never used as the title.
  */
 export function resolveCertificateTitle(input: {
   name?: string | null;
@@ -957,40 +1027,46 @@ export function resolveCertificateTitle(input: {
   excerpt?: string | null;
   fallbackName?: string | null;
   diverFullName?: string | null;
+  holderName?: string | null;
   certNumber?: string | null;
   page?: number | null;
 }): CertificateTitleResolution {
   const raw = (input.name ?? "").trim();
   const filenameNamed = Boolean(raw) && looksLikeFilenameTitle(raw);
   const named = filenameNamed ? "" : raw;
-  const rejected = Boolean(named) && isPersonCertificateTitle(named, input.diverFullName);
-  const stripped = named ? stripHolderFromTitle(named, input.diverFullName) : "";
-  const strippedUseful =
-    Boolean(stripped) &&
-    !isPersonCertificateTitle(stripped, input.diverFullName) &&
-    hasCertificateSignal(stripped);
+  const rejected = Boolean(named) && isPersonCertificateTitle(named, input.diverFullName, input.holderName);
+  // The organisation name is not a title. A certificate type that was written in that field still is.
+  const namedIsIssuer =
+    Boolean(named) && isIssuingBodyTitle(named, input.issuingBody) && !printedCertificateTitle(named);
+  const stripped = named && !namedIsIssuer ? stripHolderFromTitle(named, input.diverFullName, input.holderName) : "";
+  const context = [named, input.excerpt].filter(Boolean).join("\n");
+  const titleUseful = (value: string) =>
+    Boolean(value) &&
+    !isPersonCertificateTitle(value, input.diverFullName, input.holderName) &&
+    hasCertificateVocabulary(value);
+  const strippedUseful = titleUseful(stripped);
 
-  if (named && !rejected) {
-    const cleaned = stripHolderFromTitle(named, input.diverFullName);
-    if (
-      cleaned &&
-      cleaned !== raw &&
-      hasCertificateSignal(cleaned) &&
-      !isPersonCertificateTitle(cleaned, input.diverFullName)
-    ) {
+  if (named && !rejected && !namedIsIssuer) {
+    const cleaned = stripHolderFromTitle(named, input.diverFullName, input.holderName);
+    if (cleaned && cleaned !== raw && titleUseful(cleaned)) {
       return {
-        title: printedCertificateTitle(cleaned) ?? cleaned,
+        title: keptCertificateTitle(cleaned, input.excerpt ?? ""),
         rejectedPersonName: true,
         needsReview: false,
         reviewNote: null,
       };
     }
-    return { title: named, rejectedPersonName: false, needsReview: false, reviewNote: null };
+    return {
+      title: expandStcwTitle(named, context),
+      rejectedPersonName: false,
+      needsReview: false,
+      reviewNote: null,
+    };
   }
 
   if (strippedUseful) {
     return {
-      title: printedCertificateTitle(stripped) ?? stripped,
+      title: keptCertificateTitle(stripped, input.excerpt ?? ""),
       rejectedPersonName: true,
       needsReview: false,
       reviewNote: null,
@@ -1001,34 +1077,35 @@ export function resolveCertificateTitle(input: {
     [input.excerpt, input.issuingBody, input.fallbackName, filenameNamed ? raw : ""].filter(Boolean).join("\n"),
   );
   if (recovered) {
-    return { title: recovered, rejectedPersonName: rejected, needsReview: false, reviewNote: null };
+    return {
+      title: expandStcwTitle(recovered, `${context}\n${recovered}`),
+      rejectedPersonName: rejected,
+      needsReview: false,
+      reviewNote: null,
+    };
   }
 
-  const fromFile = filenameAsCertificateTitle(input.fallbackName, input.diverFullName);
+  const fromFile = filenameAsCertificateTitle(input.fallbackName, input.diverFullName, input.holderName);
   if (fromFile) {
     const confident = Boolean(printedCertificateTitle(fromFile));
+    const title = expandStcwTitle(fromFile, `${context}\n${fromFile}`);
     return {
-      title: fromFile,
+      title,
       rejectedPersonName: rejected,
       needsReview: rejected && !confident,
-      reviewNote: rejected && !confident ? personTitleNote(raw, fromFile) : null,
+      reviewNote: rejected && !confident ? personTitleNote(raw, title) : null,
     };
   }
 
-  const body = (input.issuingBody ?? "").trim();
-  if (body && !isPersonCertificateTitle(body, input.diverFullName) && !isReviewPlaceholder(body)) {
-    return {
-      title: body,
-      rejectedPersonName: rejected,
-      needsReview: rejected,
-      reviewNote: rejected ? personTitleNote(raw, body) : null,
-    };
-  }
-
-  if (!rejected) {
+  if (!rejected && !namedIsIssuer) {
     const printedFromFile = printedCertificateTitle(filenameStem(input.fallbackName));
     if (printedFromFile && !looksLikeFilenameTitle(printedFromFile)) {
-      return { title: printedFromFile, rejectedPersonName: false, needsReview: false, reviewNote: null };
+      return {
+        title: expandStcwTitle(printedFromFile, `${context}\n${printedFromFile}`),
+        rejectedPersonName: false,
+        needsReview: false,
+        reviewNote: null,
+      };
     }
     return { title: "", rejectedPersonName: false, needsReview: false, reviewNote: null };
   }
@@ -1037,9 +1114,9 @@ export function resolveCertificateTitle(input: {
   const title = extra ? `${REVIEW_TITLE} (${extra})` : REVIEW_TITLE;
   return {
     title,
-    rejectedPersonName: true,
+    rejectedPersonName: rejected,
     needsReview: true,
-    reviewNote: personTitleNote(raw, title),
+    reviewNote: namedIsIssuer && !rejected ? issuerTitleNote(raw) : personTitleNote(raw, null),
   };
 }
 
@@ -1067,6 +1144,7 @@ export function certificationNameForStorage(input: {
   excerpt?: string | null;
   fallbackName?: string | null;
   diverFullName?: string | null;
+  holderName?: string | null;
 }): { name: string } | { error: string } {
   const trimmed = input.name?.trim() ?? "";
   if (!trimmed) return { name: trimmed };
@@ -1400,6 +1478,7 @@ function prepareCertificateRead(
     excerpt: read.excerpt,
     fallbackName,
     diverFullName,
+    holderName: read.holder_name,
     certNumber: read.cert_number,
     page: read.page,
   });
@@ -1430,7 +1509,7 @@ function prepareCertificateRead(
   const unusable =
     !candidateName ||
     looksLikeFilenameTitle(candidateName) ||
-    isPersonCertificateTitle(candidateName, diverFullName);
+    isPersonCertificateTitle(candidateName, diverFullName, read.holder_name);
   if (unusable) {
     return empty(
       titleWarning ||

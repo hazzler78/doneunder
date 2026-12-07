@@ -1159,6 +1159,7 @@ export async function runHermesDiverTurn(input: HermesDiverTurnInput): Promise<H
               excerpt: read.excerpt,
               fallbackName: file.name,
               diverFullName: input.displayName,
+              holderName: read.holder_name,
               certNumber: read.cert_number,
               page: read.page,
             });

@@ -34,6 +34,27 @@ describe("same certificate title", () => {
     assert.equal(sameCertificateTitle("BOSIET", "BOSIET with CA-EBS"), false);
     assert.equal(sameCertificateTitle("IMCA Surface Supplied", "IMCA Surface Supplied (Top Up)"), false);
     assert.equal(sameCertificateTitle("HSE Diver Medical", "HSE Surface Supplied Diver"), false);
+    assert.equal(sameCertificateTitle("STCW", "STCW Advanced Fire Fighting"), false);
+    assert.equal(sameCertificateTitle("STCW Basic Safety Training", "Helideck Firefighting"), false);
+  });
+
+  it("treats short and full STCW Basic Safety Training as one ticket and keeps the full title", () => {
+    assert.equal(sameCertificateTitle("STCW", "STCW Basic Safety Training"), true);
+    assert.equal(sameCertificateTitle("STCW Basic Safety", "STCW Basic Safety Training"), true);
+    assert.equal(preferredCertificateTitle("STCW", "STCW Basic Safety Training"), "STCW Basic Safety Training");
+    assert.equal(preferredCertificateTitle("STCW Basic Safety Training", "STCW"), "STCW Basic Safety Training");
+    const collapsed = collapseCertificateReads([
+      { name: "STCW", cert_number: "EX-TEST-0301", expiry_date: "2030-01-01" },
+      { name: "STCW Basic Safety Training", cert_number: "EX-TEST-0301" },
+    ]);
+    assert.equal(collapsed.length, 1);
+    assert.equal(collapsed[0]?.name, "STCW Basic Safety Training");
+    assert.equal(collapsed[0]?.expiry_date, "2030-01-01");
+    const renewed = collapseCertificateReads([
+      { name: "STCW", expiry_date: "2028-01-01" },
+      { name: "STCW Basic Safety Training", expiry_date: "2030-01-01" },
+    ]);
+    assert.equal(renewed.length, 2);
   });
 });
 
@@ -127,6 +148,13 @@ describe("one upload, one certificate row", () => {
       fileReadIsSingleTicket([
         { name: "Escape chute certificate" },
         { name: "Norwegian competence approval" },
+      ]),
+      false,
+    );
+    assert.equal(
+      fileReadIsSingleTicket([
+        { name: "STCW Basic Safety Training", cert_number: "EX-TEST-0301" },
+        { name: "Helideck Firefighting", cert_number: "EX-TEST-0302" },
       ]),
       false,
     );
